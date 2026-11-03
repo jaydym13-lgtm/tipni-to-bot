@@ -808,7 +808,7 @@ const slovnikTymu = {
     "Celtic FC": "Celtic", "Celtic": "Celtic",
     "AS Monaco FC": "Monaco", "AS Monaco": "Monaco", "Monaco": "Monaco",
     "Stade Brestois 29": "Brest", "Stade Brestois": "Brest", "Brest": "Brest",
-    "Lille OSC": "Lille", "Lille": "Lille",
+    "LOSC Lille": "Lille", "LOSC": "Lille", "Lille OSC": "Lille", "Lille": "Lille",
     "SK Sturm Graz": "Sturm Graz", "Sturm Graz": "Sturm Graz",
     "FC Salzburg": "Salcburk", "Red Bull Salzburg": "Salcburk", "Salzburg": "Salcburk",
     "GNK Dinamo Zagreb": "Dinamo Záhřeb", "Dinamo Zagreb": "Dinamo Záhřeb",
@@ -4348,13 +4348,21 @@ async function providniApiHeartbeat() {
     }
 }
 
-// 🩺 GENERÁLNÍ KONSOLIDÁTOR VŠECH LIG: Sloučí tipy, vymaže zrcadlové zápasy a duplikáty v celé aplikaci
+// 🩺 GENERÁLNÍ KONSOLIDÁTOR VŠECH LIG: Sloučí tipy, vymaže zrcadlové zápasy a vygeneruje auditní report
 async function opravitVsechnyLigyKonsolidace() {
     console.log("=========================================================================");
     console.log("🩺 REPAIR ENGINE: Zahajuji generální očistu všech soutěží od duplikátů...");
     console.log("=========================================================================");
 
-    const ligyKOciste = ["Chance Liga", "Premier League", "Tipsport Extraliga"];
+    const ligyKOciste = ["Chance Liga", "Premier League", "Tipsport Extraliga", "Liga mistrů"];
+
+    const auditReport = {
+        casAuditu: new Date().toISOString(),
+        celkemSmazanoZmetku: 0,
+        celkemSloucenoTipu: 0,
+        pocetKonfliktu: 0,
+        ligy: {}
+    };
 
     for (const leagueName of ligyKOciste) {
         const ligaKlic = String(leagueName).replace(/ /g, "_");
@@ -4372,6 +4380,7 @@ async function opravitVsechnyLigyKonsolidace() {
         let batchFirestore = db.batch();
         let batchPocet = 0;
         let sloucenoTipuLigy = 0;
+        const ligoveKolize = [];
 
         for (const [koloNazev, zapasyVKole] of Object.entries(kolaMap)) {
             const tymyVKole = new Map();
@@ -4380,12 +4389,25 @@ async function opravitVsechnyLigyKonsolidace() {
                 const dNorm = PL_NORM(slovnikTymu[zapas.domaci] || zapas.domaci);
                 const hNorm = PL_NORM(slovnikTymu[zapas.hoste] || zapas.hoste);
 
-                const existujiciD = tymyVKole.get(dNorm);
-                const existujiciH = tymyVKole.get(hNorm);
-                const kolizniZapas = existujiciD || existujiciH;
+                let kolizniZapas = null;
+                for (const [tNorm, existujiciZ] of tymyVKole.entries()) {
+                    if (existujiciZ.id === zapas.id) continue;
+                    if (tNorm === dNorm || tNorm === hNorm || tNorm.includes(dNorm) || dNorm.includes(tNorm) || tNorm.includes(hNorm) || hNorm.includes(tNorm)) {
+                        kolizniZapas = existujiciZ;
+                        break;
+                    }
+                }
 
                 if (kolizniZapas && kolizniZapas.id !== zapas.id) {
                     console.log(`⚠️ DETEKOVÁNA KOLIZE [${leagueName} - ${koloNazev}]: [${zapas.domaci} vs ${zapas.hoste}] koliduje s [${kolizniZapas.domaci} vs ${kolizniZapas.hoste}]`);
+
+                    let countKolizni = 0;
+                    let countZapas = 0;
+                    Object.keys(RAM_USERS_PROFILES).forEach(u => {
+                        const t = RAM_USERS_TIPS[u]?.[ligaKlic]?.tipy || {};
+                        if (t[kolizniZapas.id]) countKolizni++;
+                        if (t[zapas.id]) countZapas++;
+                    });
 
                     let spravnyZapas = kolizniZapas;
                     let zmetekZapas = zapas;
@@ -4393,13 +4415,28 @@ async function opravitVsechnyLigyKonsolidace() {
                     if (kolizniZapas.apiStatus === "POSTPONED" && zapas.apiStatus !== "POSTPONED") {
                         spravnyZapas = zapas;
                         zmetekZapas = kolizniZapas;
+                    } else if (countZapas > countKolizni) {
+                        spravnyZapas = zapas;
+                        zmetekZapas = kolizniZapas;
                     }
 
+                    const kolizeZaznam = {
+                        kolo: koloNazev,
+                        spravnyZapas: { id: spravnyZapas.id, zapas: `${spravnyZapas.domaci} vs ${spravnyZapas.hoste}` },
+                        smazanyZmetek: { id: zmetekZapas.id, zapas: `${zmetekZapas.domaci} vs ${zmetekZapas.hoste}` },
+                        hraci: []
+                    };
+
                     for (const uid of Object.keys(RAM_USERS_PROFILES)) {
+                        const p = RAM_USERS_PROFILES[uid];
                         const uSouteze = RAM_USERS_TIPS[uid] || {};
                         const uTips = uSouteze[ligaKlic]?.tipy || {};
                         const tipNaZmetku = uTips[zmetekZapas.id];
                         const tipNaSpravnem = uTips[spravnyZapas.id];
+
+                        if (!tipNaZmetku && !tipNaSpravnem) continue;
+
+                        const userSezonaRef = db.collection("users").doc(uid).collection("sezony").doc(SEZONA_ID);
 
                         if (tipNaZmetku && !tipNaSpravnem) {
                             if (!RAM_USERS_TIPS[uid][ligaKlic]) RAM_USERS_TIPS[uid][ligaKlic] = { tipy: {} };
@@ -4407,8 +4444,8 @@ async function opravitVsechnyLigyKonsolidace() {
                                 ...tipNaZmetku,
                                 matchId: spravnyZapas.id
                             };
+                            delete RAM_USERS_TIPS[uid][ligaKlic].tipy[zmetekZapas.id];
 
-                            const userSezonaRef = db.collection("users").doc(uid).collection("sezony").doc(SEZONA_ID);
                             batchFirestore.set(userSezonaRef, {
                                 souteze: {
                                     [ligaKlic]: {
@@ -4424,9 +4461,84 @@ async function opravitVsechnyLigyKonsolidace() {
                             }, { merge: true });
                             batchPocet++;
                             sloucenoTipuLigy++;
+
+                            kolizeZaznam.hraci.push({
+                                uid,
+                                nickname: p.nickname || "Hráč",
+                                stav: "SLOUCENO_BEZ_KONFLIKTU",
+                                tipPuvodni: null,
+                                tipZmetek: `${tipNaZmetku.tip_domaci}:${tipNaZmetku.tip_hoste}${tipNaZmetku.postup ? ` (${tipNaZmetku.postup})` : ''}`,
+                                vyslednyTip: `${tipNaZmetku.tip_domaci}:${tipNaZmetku.tip_hoste}${tipNaZmetku.postup ? ` (${tipNaZmetku.postup})` : ''}`,
+                                poznamka: "Tip byl pouze na duplikátu, úspěšně přenesen na správný zápas."
+                            });
+                        } else if (tipNaZmetku && tipNaSpravnem) {
+                            const tDSpravny = parseInt(tipNaSpravnem.tip_domaci, 10);
+                            const tHSpravny = parseInt(tipNaSpravnem.tip_hoste, 10);
+                            const tDZmetek = parseInt(tipNaZmetku.tip_domaci, 10);
+                            const tHZmetek = parseInt(tipNaZmetku.tip_hoste, 10);
+
+                            const jeShodny = (tDSpravny === tDZmetek && tHSpravny === tHZmetek && (tipNaSpravnem.postup || '') === (tipNaZmetku.postup || ''));
+
+                            batchFirestore.set(userSezonaRef, {
+                                souteze: {
+                                    [ligaKlic]: {
+                                        tipy: {
+                                            [zmetekZapas.id]: admin.firestore.FieldValue.delete()
+                                        }
+                                    }
+                                }
+                            }, { merge: true });
+                            batchPocet++;
+                            delete RAM_USERS_TIPS[uid][ligaKlic].tipy[zmetekZapas.id];
+
+                            if (jeShodny) {
+                                kolizeZaznam.hraci.push({
+                                    uid,
+                                    nickname: p.nickname || "Hráč",
+                                    stav: "SHODNE_TIPY",
+                                    tipPuvodni: `${tDSpravny}:${tHSpravny}`,
+                                    tipZmetek: `${tDZmetek}:${tHZmetek}`,
+                                    vyslednyTip: `${tDSpravny}:${tHSpravny}`,
+                                    poznamka: "Hráč měl identický tip na obou zápasech. Duplikát vymazán."
+                                });
+                            } else {
+                                auditReport.pocetKonfliktu++;
+                                const timeSpravny = Date.parse(tipNaSpravnem.createdAt || 0) || 0;
+                                const timeZmetek = Date.parse(tipNaZmetku.createdAt || 0) || 0;
+                                const pouzitZmetek = timeZmetek > timeSpravny;
+
+                                let vyslednyObj = tipNaSpravnem;
+                                let poznamka = `Ponechán tip ze správného zápasu (${tDSpravny}:${tHSpravny}).`;
+
+                                if (pouzitZmetek) {
+                                    vyslednyObj = { ...tipNaZmetku, matchId: spravnyZapas.id };
+                                    RAM_USERS_TIPS[uid][ligaKlic].tipy[spravnyZapas.id] = vyslednyObj;
+                                    batchFirestore.set(userSezonaRef, {
+                                        souteze: {
+                                            [ligaKlic]: {
+                                                tipy: {
+                                                    [spravnyZapas.id]: vyslednyObj
+                                                }
+                                            }
+                                        }
+                                    }, { merge: true });
+                                    poznamka = `Ponechán novější tip ze zmetka (${tDZmetek}:${tHZmetek}).`;
+                                }
+
+                                kolizeZaznam.hraci.push({
+                                    uid,
+                                    nickname: p.nickname || "Hráč",
+                                    stav: "⚠️ KONFLIKT_ODLISNE_TIPY",
+                                    tipPuvodni: `${tDSpravny}:${tHSpravny}`,
+                                    tipZmetek: `${tDZmetek}:${tHZmetek}`,
+                                    vyslednyTip: `${vyslednyObj.tip_domaci}:${vyslednyObj.tip_hoste}`,
+                                    poznamka: poznamka
+                                });
+                            }
                         }
                     }
 
+                    ligoveKolize.push(kolizeZaznam);
                     smazatIds.add(zmetekZapas.id);
                 } else {
                     tymyVKole.set(dNorm, zapas);
@@ -4453,13 +4565,24 @@ async function opravitVsechnyLigyKonsolidace() {
             await batchFirestore.commit();
         }
 
+        auditReport.celkemSmazanoZmetku += smazatIds.size;
+        auditReport.celkemSloucenoTipu += sloucenoTipuLigy;
+        auditReport.ligy[leagueName] = {
+            smazanoZmetku: smazatIds.size,
+            sloucenoTipu: sloucenoTipuLigy,
+            kolize: ligoveKolize
+        };
+
         console.log(`💾 REPAIR DOKONČEN [${leagueName}]: Smazáno ${smazatIds.size} zmetků, sloučeno ${sloucenoTipuLigy} tipů.`);
-        await rekonstruujAgregatyProLigu(leagueName, true);
+        if (smazatIds.size > 0 || sloucenoTipuLigy > 0) {
+            await rekonstruujAgregatyProLigu(leagueName, true);
+        }
     }
 
     await generujHallOfFameR2();
     await aktualizujLiveRadarR2();
     console.log("🏁 GENERÁLNÍ OČISTA VŠECH LIG DOKONČENA.");
+    return auditReport;
 }
 
 // 🔄 KOMPLETNÍ RESTORER ODEHRANÝCH KOL: Vrátí správná kola (1-4 v PL, 1-8 v Chance), data i pořadatelství týmů
@@ -4702,7 +4825,7 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                         }
                     }
 
-                    // 🛡️ PÁROVÁNÍ ZÁPASŮ:
+                    // 🛡️ PÁROVÁNÍ ZÁPASŮ (SUBSTRING MATCH + KONTROLA KOLIZE V KOLE):
                     const existingEntry = Object.entries(RAM_CENTRAL_MATCHES[leagueName] || {}).find(([mId, z]) => {
                         if (claimedMatchIds.has(mId)) return false;
                         if (mId === String(item.id)) return true;
@@ -4710,17 +4833,28 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                         const zDomNorm = PL_NORM(slovnikTymu[z.domaci] || z.domaci);
                         const zHosNorm = PL_NORM(slovnikTymu[z.hoste] || z.hoste);
 
-                        const jeShodaTymu = (zDomNorm === curDomNorm && zHosNorm === curHosNorm);
-                        const jeSwapTymu = (zDomNorm === curHosNorm && zHosNorm === curDomNorm);
+                        const shodaDom = (zDomNorm === curDomNorm) || zDomNorm.includes(curDomNorm) || curDomNorm.includes(zDomNorm);
+                        const shodaHos = (zHosNorm === curHosNorm) || zHosNorm.includes(curHosNorm) || curHosNorm.includes(zHosNorm);
+                        const jeShodaTymu = shodaDom && shodaHos;
 
-                        if (!jeShodaTymu && !jeSwapTymu) return false;
+                        const swapDom = (zDomNorm === curHosNorm) || zDomNorm.includes(curHosNorm) || curHosNorm.includes(zDomNorm);
+                        const swapHos = (zHosNorm === curDomNorm) || zHosNorm.includes(curDomNorm) || curDomNorm.includes(zHosNorm);
+                        const jeSwapTymu = swapDom && swapHos;
 
                         const zRoundNum = parseInt(String(z.kolo || "").replace(/[^0-9]/g, ""), 10);
                         const zMs = Date.parse(z.datum);
                         const isSameRound = Boolean(zRoundNum && itemRoundNum && zRoundNum === itemRoundNum);
-                        const isCloseDate = Boolean(zMs && itemMs && Math.abs(zMs - itemMs) < 5 * 24 * 60 * 60 * 1000);
+                        const isCloseDate = Boolean(zMs && itemMs && Math.abs(zMs - itemMs) < 4 * 24 * 60 * 60 * 1000);
 
-                        return isSameRound || isCloseDate;
+                        if ((jeShodaTymu || jeSwapTymu) && (isSameRound || isCloseDate)) return true;
+
+                        // 🔒 ŽELEZNÉ PRAVIDLO: Jeden tým nemůže hrát v jednom kole dva různé zápasy
+                        if (isSameRound && (shodaDom || shodaHos || swapDom || swapHos)) {
+                            console.log(`🛡️ IMPORTER KOLIZE [${leagueName} - ${itemRoundNum}. kolo]: Detekován duplikát pro tým v kole (${domaci} vs ${hoste}). Páruji na existující zápas ${z.domaci} vs ${z.hoste} (${mId}).`);
+                            return true;
+                        }
+
+                        return false;
                     });
 
                     const matchId = existingEntry ? existingEntry[0] : String(item.id);
@@ -5016,10 +5150,23 @@ async function startEnterpriseApplication() {
             const isRepair = url.includes("repair=true");
 
             if (isRepair) {
-                console.log("🩺 SERVISNÍ PING: Spouštím generální konsolidaci VŠECH lig...");
-                opravitVsechnyLigyKonsolidace().catch(err => console.error("❌ Chyba konsolidace:", err));
-                res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-                res.end("OK - Generální očista všech lig a sloučení tipů zahájeno.");
+                console.log("🩺 SERVISNÍ PING: Spouštím generální konsolidaci VŠECH lig s auditním reportem...");
+                (async () => {
+                    try {
+                        const auditReport = await opravitVsechnyLigyKonsolidace();
+                        const datumIso = new Date().toISOString().split("T")[0];
+                        const filename = `audit_konsolidace_${datumIso}.json`;
+                        res.writeHead(200, {
+                            "Content-Type": "application/json; charset=utf-8",
+                            "Content-Disposition": `attachment; filename="${filename}"`
+                        });
+                        res.end(JSON.stringify(auditReport, null, 2));
+                    } catch (err) {
+                        console.error("❌ Chyba konsolidace:", err);
+                        res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+                        res.end(`Chyba při konsolidaci: ${err.message}`);
+                    }
+                })();
                 return;
             }
 
