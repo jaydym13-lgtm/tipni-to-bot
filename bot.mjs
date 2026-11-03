@@ -402,40 +402,50 @@ async function ulozKurzyDoR2() {
 // ⚽ SMART SYNC PLÁNOVAČ: POUZE PRO FOTBAL (S podporou ručního force pingu)
 async function smartSyncKurzu(isForce = false) {
     const nyni = new Date();
-    const denVTydnu = nyni.getDay(); // 0 = neděle, 1 = pondělí, 2 = úterý, 3 = středa, 4 = čtvrtek, 5 = pátek, 6 = sobota
+    const nowPrague = new Date(nyni.toLocaleString("en-US", { timeZone: "Europe/Prague" }));
+    const denVTydnu = nowPrague.getDay(); // 0 = Ne, 1 = Po, 2 = Út, 3 = St, 4 = Čt, 5 = Pá, 6 = So
 
-    let startBloku = new Date(nyni);
-    let konecBloku = new Date(nyni);
+    let startBloku = new Date(nowPrague);
+    let konecBloku = new Date(nowPrague);
 
-    if (denVTydnu === 6 || denVTydnu === 0 || denVTydnu === 1) {
-        const dnyDoUtery = (denVTydnu === 6 ? 3 : (denVTydnu === 0 ? 2 : 1));
-        const dnyDoCtvrtka = dnyDoUtery + 2;
-
-        startBloku.setDate(nyni.getDate() + dnyDoUtery);
+    // 1. STŘEDOTÝDENNÍ BLOK (Út, St): Liga mistrů a poháry (Út 00:00 - Čt 23:59)
+    if (denVTydnu === 2 || denVTydnu === 3) {
+        const dnyOdUtery = denVTydnu - 2; // Út = 0, St = 1
+        startBloku.setDate(nowPrague.getDate() - dnyOdUtery);
         startBloku.setHours(0, 0, 0, 0);
 
-        konecBloku.setDate(nyni.getDate() + dnyDoCtvrtka);
+        const dnyDoCtvrtka = 4 - denVTydnu; // Út = 2, St = 1
+        konecBloku.setDate(nowPrague.getDate() + dnyDoCtvrtka);
         konecBloku.setHours(23, 59, 59, 999);
-    } else {
-        const dnyDoPatku = (5 - denVTydnu);
-        const dnyDoPondeli = dnyDoPatku + 3;
+    }
+    // 2. ČTVRTEK (Přechod na víkend + čtvrteční zápasy): Čt 00:00 - Po 23:59
+    else if (denVTydnu === 4) {
+        startBloku.setHours(0, 0, 0, 0);
+        konecBloku.setDate(nowPrague.getDate() + 4); // Čt -> Po
+        konecBloku.setHours(23, 59, 59, 999);
+    }
+    // 3. PONDĚLÍ (Dohrávka víkendu + příprava na LM): Po 00:00 - Čt 23:59
+    else if (denVTydnu === 1) {
+        startBloku.setHours(0, 0, 0, 0);
+        konecBloku.setDate(nowPrague.getDate() + 3); // Po -> Čt
+        konecBloku.setHours(23, 59, 59, 999);
+    }
+    // 4. VÍKENDOVÝ BLOK (Pá, So, Ne): Chance Liga & Premier League (Pá 00:00 - Po 23:59)
+    else {
+        const dnyOdPatku = (denVTydnu === 5) ? 0 : (denVTydnu === 6 ? 1 : 2); // Pá = 0, So = 1, Ne = 2
+        startBloku.setDate(nowPrague.getDate() - dnyOdPatku);
+        startBloku.setHours(0, 0, 0, 0);
 
-        if (denVTydnu === 5) {
-            startBloku = new Date(nyni.getTime() - (2 * 60 * 60 * 1000));
-        } else {
-            startBloku.setDate(nyni.getDate() + dnyDoPatku);
-            startBloku.setHours(0, 0, 0, 0);
-        }
-
-        konecBloku.setDate(nyni.getDate() + dnyDoPondeli);
+        const dnyDoPondeli = (denVTydnu === 5) ? 3 : (denVTydnu === 6 ? 2 : 1); // Pá = 3, So = 2, Ne = 1
+        konecBloku.setDate(nowPrague.getDate() + dnyDoPondeli);
         konecBloku.setHours(23, 59, 59, 999);
     }
 
     const minTargetMs = startBloku.getTime();
     const maxTargetMs = konecBloku.getTime();
 
-    const datumStartStr = startBloku.toISOString().split("T")[0];
-    const datumKonecStr = konecBloku.toISOString().split("T")[0];
+    const datumStartStr = startBloku.toLocaleDateString("en-CA", { timeZone: "Europe/Prague" });
+    const datumKonecStr = konecBloku.toLocaleDateString("en-CA", { timeZone: "Europe/Prague" });
 
     console.log(`⚽ FOTBAL SYNC: Kontroluji fotbalový blok (${datumStartStr} až ${datumKonecStr})${isForce ? " [FORCE OVERRIDE]" : ""}...`);
 
@@ -453,7 +463,7 @@ async function smartSyncKurzu(isForce = false) {
 
             if (matchMs >= minTargetMs && matchMs <= maxTargetMs) {
                 const matchDate = new Date(matchMs);
-                const datumIso = matchDate.toISOString().split("T")[0];
+                const datumIso = matchDate.toLocaleDateString("en-CA", { timeZone: "Europe/Prague" });
                 const datedKey = `${PL_NORM(z.domaci)} vs ${PL_NORM(z.hoste)}_${datumIso}`;
                 const uzMaKurz = z.odds || RAM_CENTRAL_ODDS[leagueName]?.[z.id] || RAM_CENTRAL_ODDS[leagueName]?.[datedKey];
 
@@ -474,12 +484,19 @@ async function smartSyncKurzu(isForce = false) {
         return;
     }
 
-    console.log(`🚀 FOTBAL SYNC: Stahuji kurzy pro ${pocetFotbalDnu} fotbalových dnů${isForce ? " [FORCE]" : ""}...`);
+    console.log(`🚀 FOTBAL SYNC: Stahuji kurzy pro ${pocetFotbalDnu} fotbalových dnů (${Array.from(dnyKeStazeni.football).join(", ")})${isForce ? " [FORCE]" : ""}...`);
 
     let celkemNaparovano = 0;
     for (const datum of dnyKeStazeni.football) {
-        celkemNaparovano += await stahniDenniKurzyRapidApi("football", datum);
-        RAM_PROCESSED_ODDS_DAYS.add(`football_${datum}`);
+        const naparovano = await stahniDenniKurzyRapidApi("football", datum);
+        celkemNaparovano += naparovano;
+        const dayKey = `football_${datum}`;
+        if (naparovano > 0) {
+            RAM_PROCESSED_ODDS_DAYS.add(dayKey);
+        } else if (isForce) {
+            RAM_PROCESSED_ODDS_DAYS.delete(dayKey);
+            console.log(`ℹ️ RAPIDAPI [football ${datum}]: Kurzy zatím nebyly vypsány (0 napárováno). Den ponechávám odemčený.`);
+        }
     }
 
     await ulozProcessedDaysDoR2();
