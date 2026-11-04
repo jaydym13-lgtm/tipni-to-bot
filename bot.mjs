@@ -1052,7 +1052,8 @@ async function uploadToR2(leagueName, filename, jsonData) {
                 Bucket: BUCKET_NAME,
                 Key: dynamicPath,
                 Body: bodyText,
-                ContentType: "application/json"
+                ContentType: "application/json",
+                CacheControl: "public, max-age=5, must-revalidate"
             }));
             return;
         } catch (err) {
@@ -3708,8 +3709,14 @@ async function rekonstruujAgregatyProLigu(leagueName, forceWriteHistory = false,
         `${p.uid}:${p.celkemBodu}_${p.presneVysledkyCount}_${p.spravneTendenceCount}_${p.celkemBoduLive}`
     ).sort().join('|');
 
-    // 🛡️ ČISTÝ PODPIS TABULKY: Žebříček sleduje pouze zápasy a body (kurzy sem nepatří!)
-    const aktualniOtisk = `${cistaDataZapasu}#${cisteBodyTabulky}#${liveMatchIds.length > 0}`;
+    // 👥 OTISK PARTIČEK: Sleduje změny členů a stavů skupin pro bleskové propsání
+    const cistaDataSkupin = Object.values(RAM_GROUPS)
+        .filter(g => g.liga === leagueName)
+        .map(g => `${g.id}:${(g.clenove || []).slice().sort().join(',')}:${g.status}`)
+        .sort().join('|');
+
+    // 🛡️ ČISTÝ PODPIS LIGY: Zápasy, body i partičky (kurzy sem nepatří!)
+    const aktualniOtisk = `${cistaDataZapasu}#${cisteBodyTabulky}#${cistaDataSkupin}#${liveMatchIds.length > 0}`;
 
     const dataSeZmenila = (RAM_LAST_DATA_SIGNATURES[leagueName] !== aktualniOtisk);
     const bodySeZmenily = (RAM_LAST_POINTS_SIGNATURES[leagueName] !== cisteBodyTabulky);
