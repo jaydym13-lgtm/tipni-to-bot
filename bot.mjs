@@ -399,7 +399,7 @@ async function ulozKurzyDoR2() {
     }
 }
 
-// ⚽ SMART SYNC PLÁNOVAČ: POUZE PRO FOTBAL (S podporou ručního force pingu)
+// ⚽ SMART SYNC PLÁNOVAČ: FOTBAL (AKTUÁLNÍ + BUDOUCÍ HERNÍ BLOK)
 async function smartSyncKurzu(isForce = false) {
     const nyni = new Date();
     const nowPrague = new Date(nyni.toLocaleString("en-US", { timeZone: "Europe/Prague" }));
@@ -408,36 +408,36 @@ async function smartSyncKurzu(isForce = false) {
     let startBloku = new Date(nowPrague);
     let konecBloku = new Date(nowPrague);
 
-    // 1. STŘEDOTÝDENNÍ BLOK (Út, St): Liga mistrů a poháry (Út 00:00 - Čt 23:59)
+    // 1. STŘED TÝDNE (Út, St): Aktuální LM (Út-Čt) + Budoucí víkend (Pá-Po) -> cíl: Pondělí 23:59
     if (denVTydnu === 2 || denVTydnu === 3) {
         const dnyOdUtery = denVTydnu - 2; // Út = 0, St = 1
         startBloku.setDate(nowPrague.getDate() - dnyOdUtery);
         startBloku.setHours(0, 0, 0, 0);
 
-        const dnyDoCtvrtka = 4 - denVTydnu; // Út = 2, St = 1
-        konecBloku.setDate(nowPrague.getDate() + dnyDoCtvrtka);
+        const dnyDoPondeli = 8 - denVTydnu; // Út = +6, St = +5
+        konecBloku.setDate(nowPrague.getDate() + dnyDoPondeli);
         konecBloku.setHours(23, 59, 59, 999);
     }
-    // 2. ČTVRTEK (Přechod na víkend + čtvrteční zápasy): Čt 00:00 - Po 23:59
+    // 2. ČTVRTEK: Víkend (Čt-Po) + Budoucí LM (Út-Čt) -> cíl: příští Čtvrtek 23:59 (+7 dní)
     else if (denVTydnu === 4) {
         startBloku.setHours(0, 0, 0, 0);
-        konecBloku.setDate(nowPrague.getDate() + 4); // Čt -> Po
+        konecBloku.setDate(nowPrague.getDate() + 7);
         konecBloku.setHours(23, 59, 59, 999);
     }
-    // 3. PONDĚLÍ (Dohrávka víkendu + příprava na LM): Po 00:00 - Čt 23:59
+    // 3. PONDĚLÍ: Dohrávka/LM (Po-Čt) + Budoucí víkend (Pá-Po) -> cíl: příští Pondělí 23:59 (+7 dní)
     else if (denVTydnu === 1) {
         startBloku.setHours(0, 0, 0, 0);
-        konecBloku.setDate(nowPrague.getDate() + 3); // Po -> Čt
+        konecBloku.setDate(nowPrague.getDate() + 7);
         konecBloku.setHours(23, 59, 59, 999);
     }
-    // 4. VÍKENDOVÝ BLOK (Pá, So, Ne): Chance Liga & Premier League (Pá 00:00 - Po 23:59)
+    // 4. VÍKEND (Pá, So, Ne): Aktuální víkend (Pá-Po) + Budoucí LM (Út-Čt) -> cíl: Čtvrtek 23:59
     else {
         const dnyOdPatku = (denVTydnu === 5) ? 0 : (denVTydnu === 6 ? 1 : 2); // Pá = 0, So = 1, Ne = 2
         startBloku.setDate(nowPrague.getDate() - dnyOdPatku);
         startBloku.setHours(0, 0, 0, 0);
 
-        const dnyDoPondeli = (denVTydnu === 5) ? 3 : (denVTydnu === 6 ? 2 : 1); // Pá = 3, So = 2, Ne = 1
-        konecBloku.setDate(nowPrague.getDate() + dnyDoPondeli);
+        const dnyDoCtvrtka = (denVTydnu === 0) ? 4 : (11 - denVTydnu); // Ne = +4, So = +5, Pá = +6
+        konecBloku.setDate(nowPrague.getDate() + dnyDoCtvrtka);
         konecBloku.setHours(23, 59, 59, 999);
     }
 
