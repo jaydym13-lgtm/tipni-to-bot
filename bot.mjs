@@ -186,7 +186,7 @@ function prevedZlomekNaKurz(fraction) {
     return parseFloat(((num / den) + 1).toFixed(2));
 }
 
-// 📦 NAČTENÍ A ZÁPIS MAPY ID Z/DO R2
+// 📦 NAČTENÍ A ZÁPIS MAPY ID Z/DO R2 (VČETNĚ NORMALIZACE ALIASŮ TÝMŮ)
 async function nactiEventMapZR2() {
     try {
         const response = await r2Client.send(new GetObjectCommand({
@@ -196,7 +196,13 @@ async function nactiEventMapZR2() {
         const strData = await response.Body.transformToString();
         const json = JSON.parse(strData);
         if (json && typeof json === "object") {
-            Object.assign(RAM_EVENT_MAP, json);
+            Object.entries(json).forEach(([evId, meta]) => {
+                if (meta && typeof meta === "object") {
+                    const dNorm = slovnikTymu[meta.domaci] || meta.domaci;
+                    const hNorm = slovnikTymu[meta.hoste] || meta.hoste;
+                    RAM_EVENT_MAP[evId] = { ...meta, domaci: dNorm, hoste: hNorm };
+                }
+            });
             console.log(`📦 R2 TREZOR: Načtena mapa ${Object.keys(RAM_EVENT_MAP).length} zápasových ID.`);
         }
     } catch (err) {
@@ -783,7 +789,7 @@ const slovnikTymu = {
     "HC Olomouc": "Olomouc", "Olomouc": "Olomouc",
     "BK Mladá Boleslav": "Ml. Boleslav", "BK Mlada Boleslav": "Ml. Boleslav", "Mladá Boleslav": "Ml. Boleslav",
     "HC Škoda Plzeň": "Plzeň", "HC Skoda Plzen": "Plzeň", "Skoda Plzen": "Plzeň", "HC Plzen": "Plzeň", "HC Plzeň": "Plzeň", "Plzen": "Plzeň", "Plzeň": "Plzeň",
-    "HC Energie Karlovy Vary": "K. Vary", "Energie Karlovy Vary": "K. Vary", "Karlovy Vary": "K. Vary",
+    "HC BYD Energie Karlovy Vary": "K. Vary", "BYD Energie Karlovy Vary": "K. Vary", "HC Energie Karlovy Vary": "K. Vary", "Energie Karlovy Vary": "K. Vary", "Karlovy Vary": "K. Vary",
     "HC Rytíři Kladno": "Kladno", "Rytíři Kladno": "Kladno", "Rytiri Kladno": "Kladno", "Kladno": "Kladno",
     "Banes Motor České Budějovice": "Č. Budějovice", "HC Motor České Budějovice": "Č. Budějovice", "Motor České Budějovice": "Č. Budějovice", "Ceske Budejovice": "Č. Budějovice", "České Budějovice": "Č. Budějovice",
     // 🏆 LIGA MISTRŮ (UEFA CHAMPIONS LEAGUE)
@@ -1428,9 +1434,49 @@ async function hydratujDataZFirestore() {
         }
     }
 
+    // 🧹 AUTOMATICKÁ NORMALIZACE NÁZVŮ TÝMŮ PODLE SLOVNÍKU (zachová matchId i všechny tipy hráčů)
+    const opravenaLigySet = new Set();
+    for (const leagueName of SEZNAM_LIG) {
+        const zapasyMap = RAM_CENTRAL_MATCHES[leagueName] || {};
+        let batch = db.batch();
+        let batchCount = 0;
+
+        for (const [mId, z] of Object.entries(zapasyMap)) {
+            const normDomaci = slovnikTymu[z.domaci] || z.domaci;
+            const normHoste = slovnikTymu[z.hoste] || z.hoste;
+
+            if (normDomaci !== z.domaci || normHoste !== z.hoste) {
+                console.log(`🏷️ NORMALIZACE TÝMU [${leagueName} - ${z.kolo}]: ${z.domaci} vs ${z.hoste} ➔ ${normDomaci} vs ${normHoste} (ID: ${mId})`);
+                z.domaci = normDomaci;
+                z.hoste = normHoste;
+                opravenaLigySet.add(leagueName);
+
+                const docRef = db.collection("ligy").doc(leagueName).collection("sezony").doc(SEZONA_ID).collection("zapasy").doc(mId);
+                batch.set(docRef, { domaci: normDomaci, hoste: normHoste }, { merge: true });
+                batchCount++;
+
+                if (batchCount >= 400) {
+                    await batch.commit();
+                    batch = db.batch();
+                    batchCount = 0;
+                }
+            }
+        }
+        if (batchCount > 0) {
+            await batch.commit();
+        }
+    }
+
     console.log("🚀 Všechna data jsou kompletně v RAM. Provádím tichou startovní inicializaci paměti...");
     await rekonstruujAgregatyVsechny(false, true); // isStartup = true (0 falešných pulsů, 0 přepisů Síně slávy)
     jeInicializovano = true;
+
+    if (opravenaLigySet.size > 0) {
+        for (const lName of opravenaLigySet) {
+            await rekonstruujAgregatyProLigu(lName, true);
+        }
+        await generujHallOfFameR2();
+    }
     console.log("✅ Úvodní inicializace paměti hotova (0 zbytečných pulsů, 0 přepisů Síně slávy). Hlídače jsou aktivní.");
 }
 
