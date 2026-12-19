@@ -5704,6 +5704,74 @@ function spoctiRozvrhPlayoff(targetM, hasP1, hasP2) {
     };
 }
 
+// 🛡️ Přísný detektor oficiálně ukončeného a vyhodnoceného zápasu pro Tipni Cup
+function jeZapasDohranyProPohar(zap) {
+    const maSkore = zap.vysledek_domaci !== undefined && zap.vysledek_domaci !== null &&
+                    zap.vysledek_hoste !== undefined && zap.vysledek_hoste !== null;
+    if (!maSkore) return false;
+    if (zap.apiStatus === "FINISHED") return true;
+    return zap.apiStatus !== "IN_PLAY" && zap.apiStatus !== "PAUSED" &&
+           zap.apiStatus !== "POSTPONED" && zap.apiStatus !== "SCHEDULED";
+}
+
+// 🇨🇿 České skloňování počtu duelů a hráčů
+function sklonujPocet(n, jeden, dvaAzCtyri, petAVice) {
+    if (n === 1) return `${n} ${jeden}`;
+    if (n >= 2 && n <= 4) return `${n} ${dvaAzCtyri}`;
+    return `${n} ${petAVice}`;
+}
+
+// ⏱️ Uzávěrka fáze Poháru: 24 hodin před výkopem dalšího kola (započítá i včasné dohrávky)
+const POHAR_DEADLINE_MS = 24 * 60 * 60 * 1000;
+const STANDARD_ZAPASU_POHAR = {
+    "Chance Liga": 8,
+    "Premier League": 10
+};
+
+function ziskejUzaverkuKolaPohar(matchesList, nextRoundNum) {
+    if (!nextRoundNum) return null;
+    const nextMatches = matchesList.filter(z => {
+        const kNum = parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10);
+        return kNum === nextRoundNum && z.apiStatus !== "POSTPONED";
+    });
+    const kickoffTimes = nextMatches
+        .map(z => Date.parse(z.datum))
+        .filter(ms => !isNaN(ms) && ms > 0);
+    if (kickoffTimes.length === 0) return null;
+    return Math.min(...kickoffTimes) - POHAR_DEADLINE_MS;
+}
+
+// 💎 Bonus za celé kolo dle rules.js (jen pro plné, oficiálně dohrané kolo bez odložených zápasů)
+function spoctiBonusZaKoloPohar(uTips, roundMatches, leagueName) {
+    const pravidla = PRAVIDLA_LIG[leagueName] || PRAVIDLA_LIG["DEFAULT"];
+    if (!pravidla.roundBonus || pravidla.roundBonus <= 0) return 0;
+
+    const ocekavanyPocet = STANDARD_ZAPASU_POHAR[leagueName] || 0;
+    const maPlnyPocet = roundMatches.length > 0 && (ocekavanyPocet === 0 || roundMatches.length >= ocekavanyPocet);
+    const vseDohrano = roundMatches.every(jeZapasDohranyProPohar);
+    if (!maPlnyPocet || !vseDohrano) return 0;
+
+    for (const zap of roundMatches) {
+        const tip = uTips[zap.id || zap.matchId];
+        if (!tip ||
+            tip.tip_domaci === undefined || tip.tip_domaci === null || String(tip.tip_domaci).trim() === '' ||
+            tip.tip_hoste === undefined || tip.tip_hoste === null || String(tip.tip_hoste).trim() === '') {
+            return 0;
+        }
+        const tD = parseInt(tip.tip_domaci, 10);
+        const tH = parseInt(tip.tip_hoste, 10);
+        const rD = parseInt(zap.vysledek_domaci, 10);
+        const rH = parseInt(zap.vysledek_hoste, 10);
+        if (isNaN(tD) || isNaN(tH) || isNaN(rD) || isNaN(rH)) return 0;
+
+        const tipRozdil = tD - tH;
+        const realRozdil = rD - rH;
+        const spravna = (tipRozdil > 0 && realRozdil > 0) || (tipRozdil < 0 && realRozdil < 0) || (tipRozdil === 0 && realRozdil === 0);
+        if (!spravna) return 0;
+    }
+    return pravidla.roundBonus;
+}
+
 // 🏆 HLAVNÍ AUTONOMNÍ REKONSTRUKTÉR TIPNI CUPU
 async function rekonstruujPoharProLigu(leagueName, zebricekPole, centralMatches) {
     // Pohár běží výhradně pro dlouhé ligové fotbalové soutěže
@@ -5718,32 +5786,51 @@ async function rekonstruujPoharProLigu(leagueName, zebricekPole, centralMatches)
     const pravidlaLigy = PRAVIDLA_LIG[leagueName] || PRAVIDLA_LIG["DEFAULT"];
     const matchesList = Object.entries(centralMatches || {}).map(([id, z]) => ({ ...z, id, matchId: id }));
 
-    // Kontrola dohrání 9. kola pro uzamčení soupisky a startovního nasazení (Seeds)
+    // Načtení zámků Poháru z RAM (s fallbackem na Firestore)
+    let lData = RAM_LEAGUES_META[leagueName];
+    if (!lData) {
+        const leagueDocSnap = await db.collection("ligy").doc(leagueName).get().catch(() => null);
+        lData = leagueDocSnap && leagueDocSnap.exists ? leagueDocSnap.data() : {};
+        RAM_LEAGUES_META[leagueName] = lData;
+    }
+    const cupLock = lData.cupLock ? { ...lData.cupLock } : {};
+    const cupLockPatch = {};
+
+    const ulozCupLockPatch = async () => {
+        if (Object.keys(cupLockPatch).length === 0) return;
+        RAM_LEAGUES_META[leagueName] = { ...(RAM_LEAGUES_META[leagueName] || {}), cupLock };
+        await db.collection("ligy").doc(leagueName)
+            .set({ cupLock: cupLockPatch }, { merge: true })
+            .catch(e => console.error(`❌ Chyba zápisu cupLock pro ${leagueName}:`, e));
+    };
+
+    // Kontrola uzavření 9. kola pro zamčení soupisky a startovního nasazení (Seeds)
     const lockMatches = matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10) === lockRoundNum);
-    const lockFinished = lockMatches.length > 0 && lockMatches.every(z => 
-        z.vysledek_domaci !== undefined && z.vysledek_domaci !== null && z.apiStatus !== "IN_PLAY" && z.apiStatus !== "PAUSED"
+    const lockAllFinished = lockMatches.length > 0 && lockMatches.every(jeZapasDohranyProPohar);
+    const lockHasLive = lockMatches.some(z => z.apiStatus === "IN_PLAY" || z.apiStatus === "PAUSED");
+    const lockDeadlineMs = ziskejUzaverkuKolaPohar(matchesList, arenaStartRound);
+    const lockFinished = lockMatches.length > 0 && !lockHasLive && (
+        lockAllFinished || (lockDeadlineMs !== null && Date.now() >= lockDeadlineMs)
     );
 
-    const leagueDocSnap = await db.collection("ligy").doc(leagueName).get().catch(() => null);
-    const lData = leagueDocSnap && leagueDocSnap.exists ? leagueDocSnap.data() : {};
-    let lockedData = lData.cupLock || null;
-
-    if (lockFinished && !lockedData && zebricekPole.length > 0) {
-        console.log(`🔒 CUP LOCK TRIGGER [${leagueName}]: 9. kolo dohráno! Zamykám nasazení ze základní ligy pro Pohárovou arénu.`);
+    if (lockFinished && !cupLock.seeds && zebricekPole.length > 0) {
+        console.log(`🔒 CUP LOCK TRIGGER [${leagueName}]: 9. kolo uzavřeno! Zamykám nasazení ze základní ligy pro Pohárovou arénu.`);
         const seeds = {};
         zebricekPole.forEach((p, idx) => {
             seeds[p.uid] = idx + 1;
         });
-        lockedData = {
-            status: "ARENA",
-            lockedAtRound: lockRoundNum,
-            lockedAt: new Date().toISOString(),
-            seeds: seeds
-        };
-        await db.collection("ligy").doc(leagueName).set({ cupLock: lockedData }, { merge: true }).catch(e => console.error("❌ Chyba zápisu cup_lock:", e));
+        cupLock.status = "ARENA";
+        cupLock.lockedAtRound = lockRoundNum;
+        cupLock.lockedAt = new Date().toISOString();
+        cupLock.seeds = seeds;
+
+        cupLockPatch.status = cupLock.status;
+        cupLockPatch.lockedAtRound = cupLock.lockedAtRound;
+        cupLockPatch.lockedAt = cupLock.lockedAt;
+        cupLockPatch.seeds = seeds;
     }
 
-    const isLocked = Boolean(lockedData && lockedData.seeds);
+    const isLocked = Boolean(cupLock.seeds);
 
     // Zápasy patřící do Pohárové arény (výhradně 10.–17. kolo)
     const arenaMatches = matchesList.filter(z => {
@@ -5751,102 +5838,173 @@ async function rekonstruujPoharProLigu(leagueName, zebricekPole, centralMatches)
         return !isNaN(kNum) && kNum >= arenaStartRound && kNum <= arenaEndRound;
     });
 
-    // 🏟️ VÝPOČET POHÁROVÉ ARÉNY (8 kol ligové fáze od 0 bodů se sledováním nejlepšího kola)
-    const arenaList = zebricekPole.map((p, idx) => {
-        let pts = 0, exact = 0, topExact = 0, tend = 0;
-        const seed = isLocked ? (lockedData.seeds[p.uid] || (idx + 1)) : (idx + 1);
-        const roundPtsMap = {};
-
-        if (isLocked && arenaMatches.length > 0) {
-            const uSouteze = RAM_USERS_TIPS[p.uid] || {};
-            const uTips = (uSouteze[ligaKlic] && uSouteze[ligaKlic].tipy) ? uSouteze[ligaKlic].tipy : {};
-
-            arenaMatches.forEach(zap => {
-                // 🛡️ STRIKTNÍ VYHODNOCENÍ: Pouze řádně ukončené zápasy (žádné live body v Aréně)
-                const isEvaluated = (zap.apiStatus === "FINISHED") || (
-                    zap.vysledek_domaci !== undefined && zap.vysledek_domaci !== null &&
-                    zap.vysledek_hoste !== undefined && zap.vysledek_hoste !== null &&
-                    zap.apiStatus !== "IN_PLAY" && zap.apiStatus !== "PAUSED" &&
-                    zap.apiStatus !== "POSTPONED" && zap.apiStatus !== "SCHEDULED"
-                );
-                if (!isEvaluated) return;
-
-                const uTip = uTips[zap.id || zap.matchId];
-                const hasTip = Boolean(uTip && uTip.tip_domaci !== undefined && uTip.tip_domaci !== null && String(uTip.tip_domaci).trim() !== '');
-
-                if (hasTip) {
-                    const b = vypocitejBodyZapasuLocal(uTip.tip_domaci, uTip.tip_hoste, zap.vysledek_domaci, zap.vysledek_hoste, uTip.postup, zap.postup, zap.isPlayoff, zap.isTopMatch, leagueName);
-                    pts += b;
-                    const kNum = String(zap.kolo || '').trim();
-                    roundPtsMap[kNum] = (roundPtsMap[kNum] || 0) + b;
-
-                    const tD = parseInt(uTip.tip_domaci, 10); const tH = parseInt(uTip.tip_hoste, 10);
-                    const rD = parseInt(zap.vysledek_domaci, 10); const rH = parseInt(zap.vysledek_hoste, 10);
-                    if (tD === rD && tH === rH) {
-                        exact++;
-                        if (zap.isTopMatch) topExact++;
-                    }
-                    if ((tD > tH && rD > rH) || (tD < tH && rD < rH) || (tD === tH && rD === rH)) {
-                        tend++;
-                    }
-                } else {
-                    const penalty = pravidlaLigy.penaltyNenatipovano || 0;
-                    pts += penalty;
-                    const kNum = String(zap.kolo || '').trim();
-                    roundPtsMap[kNum] = (roundPtsMap[kNum] || 0) + penalty;
-                }
-            });
-        } else {
-            // V náhledu (před 10. kolem) zrcadlíme aktuální ligové body jako orientační formu
-            pts = p.celkemBodu || 0;
-            exact = p.presneVysledkyCount || 0;
-            topExact = p.presneTopMatchesCount || 0;
-            tend = p.spravneTendenceCount || 0;
-        }
-
-        const bestRoundPts = Object.keys(roundPtsMap).length > 0 ? Math.max(...Object.values(roundPtsMap)) : 0;
-
-        return {
-            uid: p.uid,
-            nick: p.nickname || p.nick || "Anonym",
-            seed: seed,
-            pts: pts,
-            exact: exact,
-            topExact: topExact,
-            tend: tend,
-            bestRoundPts: bestRoundPts
-        };
+    const arenaMatchesByNum = {};
+    arenaMatches.forEach(zap => {
+        const kNum = parseInt(String(zap.kolo || "").replace(/[^0-9]/g, ""), 10);
+        if (!arenaMatchesByNum[kNum]) arenaMatchesByNum[kNum] = [];
+        arenaMatchesByNum[kNum].push(zap);
     });
 
-    // ⚖️ 5STUPŇOVÉ DETERMINISTICKÉ ŘAZENÍ ARÉNY:
-    // 1. Body v Aréně ➔ 2. Přesné výsledky ➔ 3. Přesné TOP ➔ 4. Tendence ➔ 5. Nejlepší kolo ➔ 6. Seed po 9. kole
-    arenaList.sort((a, b) => {
-        if (b.pts !== a.pts) return b.pts - a.pts;
-        if (b.exact !== a.exact) return b.exact - a.exact;
-        if (b.topExact !== a.topExact) return b.topExact - a.topExact;
-        if (b.tend !== a.tend) return b.tend - a.tend;
-        if ((b.bestRoundPts || 0) !== (a.bestRoundPts || 0)) return (b.bestRoundPts || 0) - (a.bestRoundPts || 0);
-        return a.seed - b.seed;
-    });
+    // 🏟️ POHÁROVÁ ARÉNA: Pokud už je definitivně uzavřená a zamčená, čteme ji beze změny
+    let arenaIsFinalLocked = Boolean(Array.isArray(cupLock.arenaFinal) && cupLock.arenaFinal.length >= 4);
+    let arenaList = [];
+
+    if (arenaIsFinalLocked) {
+        arenaList = cupLock.arenaFinal.map(p => ({ ...p }));
+    } else {
+        arenaList = zebricekPole.map((p, idx) => {
+            let pts = 0, exact = 0, topExact = 0, tend = 0;
+            const seed = isLocked ? (cupLock.seeds[p.uid] || (idx + 1)) : (idx + 1);
+            const roundPtsMap = {};
+
+            if (isLocked && arenaMatches.length > 0) {
+                const uSouteze = RAM_USERS_TIPS[p.uid] || {};
+                const uTips = (uSouteze[ligaKlic] && uSouteze[ligaKlic].tipy) ? uSouteze[ligaKlic].tipy : {};
+
+                Object.entries(arenaMatchesByNum).forEach(([kKey, rMatches]) => {
+                    rMatches.forEach(zap => {
+                        // 🛡️ Započítají se jen oficiálně ukončené zápasy (žádné live body ani odložené mimo termín)
+                        if (!jeZapasDohranyProPohar(zap)) return;
+
+                        const uTip = uTips[zap.id || zap.matchId];
+                        const hasTip = Boolean(
+                            uTip &&
+                            uTip.tip_domaci !== undefined && uTip.tip_domaci !== null && String(uTip.tip_domaci).trim() !== '' &&
+                            uTip.tip_hoste !== undefined && uTip.tip_hoste !== null && String(uTip.tip_hoste).trim() !== ''
+                        );
+
+                        if (hasTip) {
+                            const b = vypocitejBodyZapasuLocal(uTip.tip_domaci, uTip.tip_hoste, zap.vysledek_domaci, zap.vysledek_hoste, uTip.postup, zap.postup, zap.isPlayoff, zap.isTopMatch, leagueName);
+                            pts += b;
+                            roundPtsMap[kKey] = (roundPtsMap[kKey] || 0) + b;
+
+                            const tD = parseInt(uTip.tip_domaci, 10);
+                            const tH = parseInt(uTip.tip_hoste, 10);
+                            const rD = parseInt(zap.vysledek_domaci, 10);
+                            const rH = parseInt(zap.vysledek_hoste, 10);
+                            if (tD === rD && tH === rH) {
+                                exact++;
+                                if (zap.isTopMatch) topExact++;
+                            }
+                            if ((tD > tH && rD > rH) || (tD < tH && rD < rH) || (tD === tH && rD === rH)) {
+                                tend++;
+                            }
+                        } else {
+                            const penalty = pravidlaLigy.penaltyNenatipovano || 0;
+                            pts += penalty;
+                            roundPtsMap[kKey] = (roundPtsMap[kKey] || 0) + penalty;
+                        }
+                    });
+
+                    // 💎 Bonus za celé kolo dle rules.js (např. +5 b. v Chance Lize; 0 b. v Premier League)
+                    const rBonus = spoctiBonusZaKoloPohar(uTips, rMatches, leagueName);
+                    if (rBonus > 0) {
+                        pts += rBonus;
+                        roundPtsMap[kKey] = (roundPtsMap[kKey] || 0) + rBonus;
+                    }
+                });
+            } else {
+                // V náhledu (před 10. kolem) zrcadlíme aktuální ligové body jako orientační formu
+                pts = p.celkemBodu || 0;
+                exact = p.presneVysledkyCount || 0;
+                topExact = p.presneTopMatchesCount || 0;
+                tend = p.spravneTendenceCount || 0;
+            }
+
+            const bestRoundPts = Object.keys(roundPtsMap).length > 0 ? Math.max(...Object.values(roundPtsMap)) : 0;
+
+            return {
+                uid: p.uid,
+                nick: p.nickname || p.nick || "Anonym",
+                seed: seed,
+                pts: pts,
+                exact: exact,
+                topExact: topExact,
+                tend: tend,
+                bestRoundPts: bestRoundPts
+            };
+        });
+
+        // ⚖️ 5STUPŇOVÉ DETERMINISTICKÉ ŘAZENÍ ARÉNY:
+        // 1. Body v Aréně ➔ 2. Přesné výsledky ➔ 3. Přesné TOP ➔ 4. Tendence ➔ 5. Nejlepší kolo ➔ 6. Seed po 9. kole
+        arenaList.sort((a, b) => {
+            if (b.pts !== a.pts) return b.pts - a.pts;
+            if (b.exact !== a.exact) return b.exact - a.exact;
+            if (b.topExact !== a.topExact) return b.topExact - a.topExact;
+            if (b.tend !== a.tend) return b.tend - a.tend;
+            if ((b.bestRoundPts || 0) !== (a.bestRoundPts || 0)) return (b.bestRoundPts || 0) - (a.bestRoundPts || 0);
+            return a.seed - b.seed;
+        });
+    }
 
     const N = arenaList.length;
-    if (N < 4) return;
+    if (N < 4) {
+        await ulozCupLockPatch();
+        return;
+    }
 
-    // 🔢 Výpočet 3 postupových pásem
+    // 🔢 Výpočet 3 postupových pásem a harmonogramu Play-off
     const pasma = spoctiPoharovaPasma(N);
+    const schedule = spoctiRozvrhPlayoff(pasma.targetM, pasma.numPredkolo1Duels > 0, pasma.numPredkolo2Duels > 0);
+    const firstPlayoffRound = schedule.predkolo1?.[0] || schedule.predkolo2?.[0] || schedule.of?.[0] || schedule.qf?.[0] || null;
 
-    // Kontrola, zda je kompletně dohráno 17. kolo (konec Arény)
-    const r17Matches = matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, '')) === arenaEndRound);
-    const r17Finished = r17Matches.length > 0 && r17Matches.every(z => z.vysledek_domaci !== undefined && z.apiStatus !== 'IN_PLAY');
+    // Kontrola uzavření Pohárové arény (17. kolo dohráno, případné odložené do 24 h před 1. fází Play-off)
+    const arenaDeadlineMs = ziskejUzaverkuKolaPohar(matchesList, firstPlayoffRound);
+    const arenaAllFinished = arenaMatches.length > 0 && arenaMatches.every(jeZapasDohranyProPohar);
+    const arenaHasLive = arenaMatches.some(z => z.apiStatus === "IN_PLAY" || z.apiStatus === "PAUSED");
+    const r17Matches = matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10) === arenaEndRound);
+    const r17NoActiveRemaining = r17Matches.length > 0 && r17Matches.every(z => z.apiStatus === "POSTPONED" || jeZapasDohranyProPohar(z));
+    const r17HasAnyFinished = r17Matches.some(jeZapasDohranyProPohar);
+
+    if (!arenaIsFinalLocked && isLocked && arenaMatches.length > 0 && !arenaHasLive &&
+        (arenaAllFinished || (r17NoActiveRemaining && arenaDeadlineMs !== null && Date.now() >= arenaDeadlineMs))) {
+        const sanitizedArena = arenaList.map(p => ({
+            uid: p.uid || '',
+            nick: p.nick || 'Anonym',
+            seed: p.seed ?? 999,
+            pts: p.pts ?? 0,
+            exact: p.exact ?? 0,
+            topExact: p.topExact ?? 0,
+            tend: p.tend ?? 0,
+            bestRoundPts: p.bestRoundPts ?? 0
+        }));
+        cupLock.arenaFinal = sanitizedArena;
+        cupLock.arenaFinalLockedAt = new Date().toISOString();
+        cupLock.status = "PLAYOFF";
+
+        cupLockPatch.arenaFinal = sanitizedArena;
+        cupLockPatch.arenaFinalLockedAt = cupLock.arenaFinalLockedAt;
+        cupLockPatch.status = "PLAYOFF";
+
+        arenaIsFinalLocked = true;
+        console.log(`🔒 CUP ARENA LOCK [${leagueName}]: Pohárová aréna definitivně uzavřena (${sanitizedArena.length} hráčů).`);
+    }
 
     let playoffData = null;
-    if (r17Finished) {
-        playoffData = sestavElastickePlayoff(leagueName, arenaList, pasma, matchesList);
+    if (arenaIsFinalLocked || (isLocked && r17NoActiveRemaining && r17HasAnyFinished)) {
+        const poResult = sestavElastickePlayoff(
+            leagueName,
+            arenaList,
+            pasma,
+            matchesList,
+            cupLock.stageLocks || {},
+            arenaIsFinalLocked
+        );
+        playoffData = poResult.playoffData;
+
+        if (Object.keys(poResult.newStageLocks).length > 0) {
+            if (!cupLock.stageLocks) cupLock.stageLocks = {};
+            Object.assign(cupLock.stageLocks, poResult.newStageLocks);
+            cupLockPatch.stageLocks = { ...(cupLockPatch.stageLocks || {}), ...poResult.newStageLocks };
+        }
     }
+
+    await ulozCupLockPatch();
 
     const cupJson = {
         leagueName: leagueName,
         status: playoffData ? "PLAYOFF" : (isLocked ? "ARENA" : "PREVIEW"),
+        arenaFinalLocked: arenaIsFinalLocked,
         totalPlayers: N,
         qualificationEndRound: lockRoundNum,
         arenaStartRound: arenaStartRound,
@@ -5865,52 +6023,125 @@ async function rekonstruujPoharProLigu(leagueName, zebricekPole, centralMatches)
 }
 
 // 🌳 ELASTICKÝ BRACKET GENERÁTOR S KRÁLOVSKÝMI VOLNY A GRAND SLAM SEEDINGEM
-function sestavElastickePlayoff(leagueName, arenaList, pasma, matchesList) {
+function sestavElastickePlayoff(leagueName, arenaList, pasma, matchesList, existingStageLocks = {}, canLockStages = true) {
     const ligaKlic = String(leagueName).replace(/ /g, '_');
+    const pravidlaLigy = PRAVIDLA_LIG[leagueName] || PRAVIDLA_LIG["DEFAULT"];
+    const penaltyNenatipovano = pravidlaLigy.penaltyNenatipovano || 0;
     const N = arenaList.length;
     const hasP1 = pasma.numPredkolo1Duels > 0;
     const hasP2 = pasma.numPredkolo2Duels > 0;
     const schedule = spoctiRozvrhPlayoff(pasma.targetM, hasP1, hasP2);
+    const newStageLocks = {};
 
     const getPlayerRoundStats = (uid, roundNum) => {
-        if (!uid) return { pts: 0, exact: 0, topExact: 0, tend: 0, isStarted: false };
+        const roundMatches = roundNum
+            ? matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10) === roundNum)
+            : [];
+
+        const hasLive = roundMatches.some(z => z.apiStatus === "IN_PLAY" || z.apiStatus === "PAUSED");
+        const hasEvaluated = roundMatches.some(jeZapasDohranyProPohar);
+        const isStarted = hasEvaluated || hasLive;
+
+        if (!uid) {
+            return { pts: 0, livePts: 0, roundBonus: 0, exact: 0, topExact: 0, tend: 0, isStarted, hasLive };
+        }
+
         const uSouteze = RAM_USERS_TIPS[uid] || {};
         const uTips = uSouteze[ligaKlic]?.tipy || {};
-        const roundMatches = matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, '')) === roundNum);
-        let pts = 0, exact = 0, topExact = 0, tend = 0, isStarted = false;
+        let pts = 0, livePts = 0, exact = 0, topExact = 0, tend = 0;
 
         roundMatches.forEach(zap => {
-            if (zap.vysledek_domaci !== undefined && zap.vysledek_domaci !== null) {
-                isStarted = true;
-                const tip = uTips[zap.id || zap.matchId];
-                if (tip) {
-                    pts += vypocitejBodyZapasuLocal(tip.tip_domaci, tip.tip_hoste, zap.vysledek_domaci, zap.vysledek_hoste, tip.postup, zap.postup, zap.isPlayoff, zap.isTopMatch, leagueName);
-                    const td = parseInt(tip.tip_domaci); const th = parseInt(tip.tip_hoste);
-                    const rd = parseInt(zap.vysledek_domaci); const rh = parseInt(zap.vysledek_hoste);
+            const isEvaluated = jeZapasDohranyProPohar(zap);
+            const isLive = (zap.apiStatus === "IN_PLAY" || zap.apiStatus === "PAUSED");
+            if (!isEvaluated && !isLive) return;
+
+            const uTip = uTips[zap.id || zap.matchId];
+            const hasTip = Boolean(
+                uTip &&
+                uTip.tip_domaci !== undefined && uTip.tip_domaci !== null && String(uTip.tip_domaci).trim() !== '' &&
+                uTip.tip_hoste !== undefined && uTip.tip_hoste !== null && String(uTip.tip_hoste).trim() !== ''
+            );
+
+            if (isEvaluated) {
+                if (hasTip) {
+                    pts += vypocitejBodyZapasuLocal(uTip.tip_domaci, uTip.tip_hoste, zap.vysledek_domaci, zap.vysledek_hoste, uTip.postup, zap.postup, zap.isPlayoff, zap.isTopMatch, leagueName);
+                    const td = parseInt(uTip.tip_domaci, 10);
+                    const th = parseInt(uTip.tip_hoste, 10);
+                    const rd = parseInt(zap.vysledek_domaci, 10);
+                    const rh = parseInt(zap.vysledek_hoste, 10);
                     if (td === rd && th === rh) {
                         exact++;
                         if (zap.isTopMatch) topExact++;
                     }
                     if ((td > th && rd > rh) || (td < th && rd < rh) || (td === th && rd === rh)) tend++;
+                } else {
+                    pts += penaltyNenatipovano;
+                }
+            }
+
+            if (isLive) {
+                if (hasTip) {
+                    const liveDom = (zap.vysledek_domaci !== undefined && zap.vysledek_domaci !== null) ? zap.vysledek_domaci : 0;
+                    const liveHos = (zap.vysledek_hoste !== undefined && zap.vysledek_hoste !== null) ? zap.vysledek_hoste : 0;
+                    livePts += vypocitejBodyZapasuLocal(uTip.tip_domaci, uTip.tip_hoste, liveDom, liveHos, uTip.postup, "", zap.isPlayoff, zap.isTopMatch, leagueName);
+                } else {
+                    livePts += penaltyNenatipovano;
                 }
             }
         });
-        return { pts, exact, topExact, tend, isStarted };
+
+        // 💎 Bonus za celé kolo dle rules.js (jen při plném počtu dohraných zápasů bez odložených)
+        const roundBonus = spoctiBonusZaKoloPohar(uTips, roundMatches, leagueName);
+        pts += roundBonus;
+
+        return { pts, livePts, roundBonus, exact, topExact, tend, isStarted, hasLive };
     };
 
-    const buildDuel = (p1SeedObj, p2SeedObj, roundL1, roundL2, duelTitle, isSingle = false) => {
+    const serializePlayerLock = (p) => ({
+        uid: p.uid ?? null,
+        nick: p.nick || 'Čeká',
+        seed: p.seed ?? null,
+        arenaRank: p.arenaRank ?? null,
+        leg1: p.leg1 ?? null,
+        leg2: p.leg2 ?? null,
+        leg1Bonus: p.leg1Bonus ?? 0,
+        leg2Bonus: p.leg2Bonus ?? 0,
+        leg1Live: 0,
+        leg2Live: 0,
+        totalPts: p.totalPts ?? 0,
+        totalLivePts: p.totalPts ?? 0,
+        hasLive: false,
+        totalExact: p.totalExact ?? 0,
+        totalTopExact: p.totalTopExact ?? 0,
+        totalTend: p.totalTend ?? 0
+    });
+
+    const buildDuel = (p1SeedObj, p2SeedObj, roundL1, roundL2, duelTitle, isSingle, isFinished, r1Complete) => {
+        const emptyStats = { pts: 0, livePts: 0, roundBonus: 0, exact: 0, topExact: 0, tend: 0, isStarted: false, hasLive: false };
         const p1L1 = getPlayerRoundStats(p1SeedObj?.uid, roundL1);
-        const p1L2 = isSingle ? { pts: 0, exact: 0, topExact: 0, tend: 0, isStarted: false } : getPlayerRoundStats(p1SeedObj?.uid, roundL2);
+        const p1L2 = isSingle ? emptyStats : getPlayerRoundStats(p1SeedObj?.uid, roundL2);
         const p2L1 = getPlayerRoundStats(p2SeedObj?.uid, roundL1);
-        const p2L2 = isSingle ? { pts: 0, exact: 0, topExact: 0, tend: 0, isStarted: false } : getPlayerRoundStats(p2SeedObj?.uid, roundL2);
+        const p2L2 = isSingle ? emptyStats : getPlayerRoundStats(p2SeedObj?.uid, roundL2);
+
+        const p1TotalPts = (p1L1.pts || 0) + (p1L2.pts || 0);
+        const p2TotalPts = (p2L1.pts || 0) + (p2L2.pts || 0);
+        const p1HasLive = Boolean(p1SeedObj?.uid && (p1L1.hasLive || (!isSingle && p1L2.hasLive)));
+        const p2HasLive = Boolean(p2SeedObj?.uid && (p2L1.hasLive || (!isSingle && p2L2.hasLive)));
 
         const p1Obj = {
             uid: p1SeedObj?.uid || null,
             nick: p1SeedObj?.nick || 'Čeká',
             seed: p1SeedObj?.arenaRank || p1SeedObj?.seed || null,
-            leg1: p1L1.isStarted ? p1L1.pts : null,
-            leg2: (!isSingle && p1L2.isStarted) ? p1L2.pts : null,
-            totalPts: (p1L1.pts || 0) + (p1L2.pts || 0),
+            arenaRank: p1SeedObj?.arenaRank || p1SeedObj?.seed || null,
+            leg1: (p1SeedObj?.uid && p1L1.isStarted) ? p1L1.pts : null,
+            leg2: (!isSingle && p1SeedObj?.uid && p1L2.isStarted) ? p1L2.pts : null,
+            leg1Bonus: p1SeedObj?.uid ? p1L1.roundBonus : 0,
+            leg2Bonus: (!isSingle && p1SeedObj?.uid) ? p1L2.roundBonus : 0,
+            leg1Live: (p1SeedObj?.uid && p1L1.hasLive) ? p1L1.livePts : 0,
+            leg2Live: (!isSingle && p1SeedObj?.uid && p1L2.hasLive) ? p1L2.livePts : 0,
+            totalPts: p1TotalPts,
+            totalLivePts: p1TotalPts + (p1SeedObj?.uid ? (p1L1.livePts + p1L2.livePts) : 0),
+            hasLive: p1HasLive,
             totalExact: p1L1.exact + p1L2.exact,
             totalTopExact: p1L1.topExact + p1L2.topExact,
             totalTend: p1L1.tend + p1L2.tend
@@ -5919,20 +6150,41 @@ function sestavElastickePlayoff(leagueName, arenaList, pasma, matchesList) {
             uid: p2SeedObj?.uid || null,
             nick: p2SeedObj?.nick || 'Čeká',
             seed: p2SeedObj?.arenaRank || p2SeedObj?.seed || null,
-            leg1: p2L1.isStarted ? p2L1.pts : null,
-            leg2: (!isSingle && p2L2.isStarted) ? p2L2.pts : null,
-            totalPts: (p2L1.pts || 0) + (p2L2.pts || 0),
+            arenaRank: p2SeedObj?.arenaRank || p2SeedObj?.seed || null,
+            leg1: (p2SeedObj?.uid && p2L1.isStarted) ? p2L1.pts : null,
+            leg2: (!isSingle && p2SeedObj?.uid && p2L2.isStarted) ? p2L2.pts : null,
+            leg1Bonus: p2SeedObj?.uid ? p2L1.roundBonus : 0,
+            leg2Bonus: (!isSingle && p2SeedObj?.uid) ? p2L2.roundBonus : 0,
+            leg1Live: (p2SeedObj?.uid && p2L1.hasLive) ? p2L1.livePts : 0,
+            leg2Live: (!isSingle && p2SeedObj?.uid && p2L2.hasLive) ? p2L2.livePts : 0,
+            totalPts: p2TotalPts,
+            totalLivePts: p2TotalPts + (p2SeedObj?.uid ? (p2L1.livePts + p2L2.livePts) : 0),
+            hasLive: p2HasLive,
             totalExact: p2L1.exact + p2L2.exact,
             totalTopExact: p2L1.topExact + p2L2.topExact,
             totalTend: p2L1.tend + p2L2.tend
         };
 
-        const isFinished = Boolean(p1Obj.uid && p2Obj.uid && (isSingle ? p1L1.isStarted : (p1L2.isStarted && p2L2.isStarted)));
-        const winnerUid = isFinished ? vyhodnotVitezePlayoffDuelu(p1Obj, p2Obj) : null;
+        const winnerUid = (isFinished && p1Obj.uid && p2Obj.uid) ? vyhodnotVitezePlayoffDuelu(p1Obj, p2Obj) : null;
+        const duelHasLive = Boolean(p1HasLive || p2HasLive);
+        const hasStarted = Boolean(p1L1.isStarted || p2L1.isStarted || (!isSingle && (p1L2.isStarted || p2L2.isStarted)));
+
+        let statusText = 'ČEKÁ';
+        if (isFinished) {
+            statusText = 'DOHRÁNO ✓';
+        } else if (duelHasLive) {
+            statusText = 'LIVE 🔴';
+        } else if (!isSingle && (p1L2.isStarted || p2L2.isStarted || r1Complete)) {
+            statusText = 'ODVETA ⏳';
+        } else if (hasStarted) {
+            statusText = isSingle ? 'PROBÍHÁ ⏳' : '1. KOLO ⏳';
+        }
 
         return {
             title: duelTitle,
-            statusText: isFinished ? 'DOHRÁNO ✓' : (p1L1.isStarted ? (isSingle ? 'LIVE 🔴' : 'ODVETA ⏳') : 'ČEKÁ NA VÝKOP'),
+            statusText: statusText,
+            isFinished: isFinished,
+            hasLive: duelHasLive,
             isSingleMatch: isSingle,
             leg1Round: roundL1,
             leg2Round: roundL2,
@@ -5943,152 +6195,344 @@ function sestavElastickePlayoff(leagueName, arenaList, pasma, matchesList) {
         };
     };
 
+    const buildStage = (stageKey, duelSpecs, roundL1, roundL2, isSingle, nextRoundNum, metaInfo, allowLock) => {
+        const lockedStage = existingStageLocks[stageKey];
+        if (lockedStage && Array.isArray(lockedStage.duels) && lockedStage.duels.length === duelSpecs.length) {
+            const lockedDuels = lockedStage.duels.map((ld, idx) => ({
+                title: duelSpecs[idx].title,
+                statusText: 'DOHRÁNO ✓',
+                isFinished: true,
+                hasLive: false,
+                isSingleMatch: isSingle,
+                leg1Round: roundL1,
+                leg2Round: roundL2,
+                p1: { ...ld.p1, leg1Live: 0, leg2Live: 0, totalLivePts: ld.p1?.totalPts ?? 0, hasLive: false },
+                p2: { ...ld.p2, leg1Live: 0, leg2Live: 0, totalLivePts: ld.p2?.totalPts ?? 0, hasLive: false },
+                winnerUid: ld.winnerUid ?? null,
+                winner: ld.winner ? { ...ld.winner } : null
+            }));
+
+            return {
+                stageObj: {
+                    stageKey,
+                    shortName: metaInfo.shortName,
+                    name: metaInfo.name,
+                    info: metaInfo.info,
+                    isFinal: Boolean(metaInfo.isFinal),
+                    isFinished: true,
+                    isLocked: true,
+                    hasLive: false,
+                    duels: lockedDuels
+                },
+                duels: lockedDuels,
+                isLocked: true
+            };
+        }
+
+        const r1Matches = roundL1
+            ? matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10) === roundL1)
+            : [];
+        const r2Matches = (!isSingle && roundL2)
+            ? matchesList.filter(z => parseInt(String(z.kolo || '').replace(/[^0-9]/g, ''), 10) === roundL2)
+            : [];
+
+        const stageHasMatches = r1Matches.length > 0 && (isSingle || r2Matches.length > 0);
+        const r1Complete = r1Matches.length > 0 && r1Matches.every(jeZapasDohranyProPohar);
+        const r2Complete = isSingle ? true : (r2Matches.length > 0 && r2Matches.every(jeZapasDohranyProPohar));
+        const stageHasLive = r1Matches.some(z => z.apiStatus === "IN_PLAY" || z.apiStatus === "PAUSED") ||
+                             r2Matches.some(z => z.apiStatus === "IN_PLAY" || z.apiStatus === "PAUSED");
+        const allPlayersKnown = duelSpecs.length > 0 && duelSpecs.every(spec => Boolean(spec.p1?.uid && spec.p2?.uid));
+        const deadlineMs = ziskejUzaverkuKolaPohar(matchesList, nextRoundNum);
+        const isPastDeadline = Boolean(deadlineMs !== null && Date.now() >= deadlineMs);
+
+        const stageReadyToClose = Boolean(
+            allowLock && stageHasMatches && allPlayersKnown && !stageHasLive &&
+            ((r1Complete && r2Complete) || isPastDeadline)
+        );
+
+        const duels = duelSpecs.map(spec =>
+            buildDuel(spec.p1, spec.p2, roundL1, roundL2, spec.title, isSingle, stageReadyToClose, r1Complete)
+        );
+
+        if (stageReadyToClose) {
+            newStageLocks[stageKey] = {
+                lockedAt: new Date().toISOString(),
+                duels: duels.map(d => ({
+                    winnerUid: d.winnerUid ?? null,
+                    winner: d.winner ? serializePlayerLock(d.winner) : null,
+                    p1: serializePlayerLock(d.p1),
+                    p2: serializePlayerLock(d.p2)
+                }))
+            };
+            console.log(`🔒 CUP STAGE LOCK [${leagueName} • ${stageKey}]: Fáze uzavřena a postupující uloženi.`);
+        }
+
+        return {
+            stageObj: {
+                stageKey,
+                shortName: metaInfo.shortName,
+                name: metaInfo.name,
+                info: metaInfo.info,
+                isFinal: Boolean(metaInfo.isFinal),
+                isFinished: stageReadyToClose,
+                isLocked: stageReadyToClose,
+                hasLive: duels.some(d => d.hasLive),
+                duels: duels
+            },
+            duels,
+            isLocked: stageReadyToClose
+        };
+    };
+
     const fullSeeding = arenaList.map((p, idx) => ({ ...p, arenaRank: idx + 1 }));
     const rounds = [];
 
     // 🥊 FÁZE 1: 1. PŘEDKOLO (pouze pro Tier 3, hrají hned)
-    const p1Winners = [];
+    let p1Winners = [];
+    let p1StageLocked = true;
     if (hasP1 && schedule.predkolo1) {
-        const p1Duels = [];
         const t3Start = pasma.doubleByesCount + pasma.singleByesCount;
+        const p1Specs = [];
         for (let i = 0; i < pasma.numPredkolo1Duels; i++) {
-            const p1 = fullSeeding[t3Start + i];
-            const p2 = fullSeeding[N - 1 - i];
-            const duel = buildDuel(p1, p2, schedule.predkolo1[0], schedule.predkolo1[1], `1. Předkolo • Duel ${i + 1}`);
-            p1Duels.push(duel);
-            if (duel.winner) p1Winners.push(duel.winner);
+            p1Specs.push({
+                p1: fullSeeding[t3Start + i] || null,
+                p2: fullSeeding[N - 1 - i] || null,
+                title: `1. Předkolo • Duel ${i + 1}`
+            });
         }
-        rounds.push({
-            name: `🥊 1. PŘEDKOLO (${schedule.predkolo1[0]}. & ${schedule.predkolo1[1]}. KOLO)`,
-            info: `${pasma.numPredkolo1Duels} duelů na odvety (${pasma.predkoloCount} hráčů ze dna Arény)`,
-            duels: p1Duels
-        });
+        const nextAfterP1 = schedule.predkolo2?.[0] || schedule.r32?.[0] || schedule.of?.[0] || schedule.qf?.[0] || null;
+        const p1Stage = buildStage(
+            'predkolo1',
+            p1Specs,
+            schedule.predkolo1[0],
+            schedule.predkolo1[1],
+            false,
+            nextAfterP1,
+            {
+                shortName: '1. PŘEDKOLO',
+                name: `🥊 1. PŘEDKOLO (${schedule.predkolo1[0]}. & ${schedule.predkolo1[1]}. KOLO)`,
+                info: `${sklonujPocet(pasma.numPredkolo1Duels, 'duel', 'duely', 'duelů')} na odvety (${sklonujPocet(pasma.predkoloCount, 'hráč', 'hráči', 'hráčů')} ze dna Arény)`,
+                isFinal: false
+            },
+            canLockStages
+        );
+        p1Winners = p1Stage.duels.map(d => d.winner).filter(Boolean);
+        p1StageLocked = p1Stage.isLocked;
+        rounds.push(p1Stage.stageObj);
     }
 
     // ⭐ FÁZE 2: 2. PŘEDKOLO (Tier 2 Single Bye + postupující z 1. předkola)
-    const p2Winners = [];
+    let p2Winners = [];
+    let p2StageLocked = true;
     if (hasP2 && schedule.predkolo2) {
         const t2Players = fullSeeding.slice(pasma.doubleByesCount, pasma.doubleByesCount + pasma.singleByesCount);
-        const p2Field = [...t2Players, ...p1Winners].sort((a, b) => (a.arenaRank || 999) - (b.arenaRank || 999));
-        const p2Duels = [];
+        const p2Field = [...t2Players, ...p1Winners].sort((a, b) => (a.arenaRank || a.seed || 999) - (b.arenaRank || b.seed || 999));
         const numP2 = pasma.numPredkolo2Duels;
+        const totalP2Slots = numP2 * 2;
+        const p2Specs = [];
         for (let i = 0; i < numP2; i++) {
-            const p1 = p2Field[i] || null;
-            const p2 = p2Field[p2Field.length - 1 - i] || null;
-            const duel = buildDuel(p1, p2, schedule.predkolo2[0], schedule.predkolo2[1], `2. Předkolo • Duel ${i + 1}`);
-            p2Duels.push(duel);
-            if (duel.winner) p2Winners.push(duel.winner);
+            p2Specs.push({
+                p1: p2Field[i] || null,
+                p2: p2Field[totalP2Slots - 1 - i] || null,
+                title: `2. Předkolo • Duel ${i + 1}`
+            });
         }
-        rounds.push({
-            name: `⭐ 2. PŘEDKOLO (${schedule.predkolo2[0]}. & ${schedule.predkolo2[1]}. KOLO)`,
-            info: `${numP2} duelů na odvety (${numP2 * 2} hráčů • zapojení Pohárového volna)`,
-            duels: p2Duels
-        });
+        const nextAfterP2 = schedule.r32?.[0] || schedule.of?.[0] || schedule.qf?.[0] || null;
+        const p2Stage = buildStage(
+            'predkolo2',
+            p2Specs,
+            schedule.predkolo2[0],
+            schedule.predkolo2[1],
+            false,
+            nextAfterP2,
+            {
+                shortName: '2. PŘEDKOLO',
+                name: `⭐ 2. PŘEDKOLO (${schedule.predkolo2[0]}. & ${schedule.predkolo2[1]}. KOLO)`,
+                info: `${sklonujPocet(numP2, 'duel', 'duely', 'duelů')} na odvety (${sklonujPocet(totalP2Slots, 'hráč', 'hráči', 'hráčů')} • zapojení Pohárového volna)`,
+                isFinal: false
+            },
+            canLockStages && p1StageLocked
+        );
+        p2Winners = p2Stage.duels.map(d => d.winner).filter(Boolean);
+        p2StageLocked = p2Stage.isLocked;
+        rounds.push(p2Stage.stageObj);
     }
 
-    // 👑 FÁZE 3: HLAVNÍ FÁZE (Tier 1 Double Bye + vítězové 2. předkola)
+    // 👑 FÁZE 3: HLAVNÍ FÁZE (Tier 1 Double Bye + vítězové předkol)
     const doubleByesPlayers = fullSeeding.slice(0, pasma.doubleByesCount);
     const mainField = [...doubleByesPlayers, ...(hasP2 ? p2Winners : (hasP1 ? p1Winners : []))]
-        .sort((a, b) => (a.arenaRank || 999) - (b.arenaRank || 999));
+        .sort((a, b) => (a.arenaRank || a.seed || 999) - (b.arenaRank || b.seed || 999));
+    const canLockMain = canLockStages && (hasP2 ? p2StageLocked : p1StageLocked);
 
     // ŠESTNÁCTIFINÁLE (pro M = 32)
     let r32Duels = [];
+    let r32StageLocked = true;
     if (pasma.targetM === 32 && schedule.r32) {
+        const r32Specs = [];
         for (let i = 0; i < 16; i++) {
-            const p1 = mainField[i] || null;
-            const p2 = mainField[31 - i] || null;
-            r32Duels.push(buildDuel(p1, p2, schedule.r32[0], schedule.r32[1], `1/16 finále • Duel ${i + 1}`));
+            r32Specs.push({
+                p1: mainField[i] || null,
+                p2: mainField[31 - i] || null,
+                title: `1/16 finále • Duel ${i + 1}`
+            });
         }
-        rounds.push({
-            name: `🏆 ŠESTNÁCTIFINÁLE (${schedule.r32[0]}. & ${schedule.r32[1]}. KOLO)`,
-            info: "16 duelů na odvety (32 hráčů)",
-            duels: r32Duels
-        });
+        const r32Stage = buildStage(
+            'r32',
+            r32Specs,
+            schedule.r32[0],
+            schedule.r32[1],
+            false,
+            schedule.of?.[0] || null,
+            {
+                shortName: 'ŠESTNÁCTIFINÁLE',
+                name: `🏆 ŠESTNÁCTIFINÁLE (${schedule.r32[0]}. & ${schedule.r32[1]}. KOLO)`,
+                info: "16 duelů na odvety (32 hráčů)",
+                isFinal: false
+            },
+            canLockMain
+        );
+        r32Duels = r32Stage.duels;
+        r32StageLocked = r32Stage.isLocked;
+        rounds.push(r32Stage.stageObj);
     }
 
     // OSMIFINÁLE (pro M >= 16)
     let ofDuels = [];
+    let ofStageLocked = true;
     if (pasma.targetM >= 16 && schedule.of) {
-        const ofField = pasma.targetM === 32
-            ? r32Duels.map(d => d.winner).filter(Boolean)
-            : mainField;
+        const ofField = pasma.targetM === 32 ? r32Duels.map(d => d.winner) : mainField;
         const pairings16 = [
             [0, 15], [7, 8], [3, 12], [4, 11],
             [1, 14], [6, 9], [2, 13], [5, 10]
         ];
-        ofDuels = pairings16.map((pair, idx) => {
-            const p1 = ofField[pair[0]] || null;
-            const p2 = ofField[pair[1]] || null;
-            return buildDuel(p1, p2, schedule.of[0], schedule.of[1], `Osmifinále • Duel ${idx + 1}`);
-        });
-        rounds.push({
-            name: `🏆 OSMIFINÁLE (${schedule.of[0]}. & ${schedule.of[1]}. KOLO)`,
-            info: "8 duelů na odvety (16 hráčů)",
-            duels: ofDuels
-        });
+        const ofSpecs = pairings16.map((pair, idx) => ({
+            p1: ofField[pair[0]] || null,
+            p2: ofField[pair[1]] || null,
+            title: `Osmifinále • Duel ${idx + 1}`
+        }));
+        const ofStage = buildStage(
+            'of',
+            ofSpecs,
+            schedule.of[0],
+            schedule.of[1],
+            false,
+            schedule.qf?.[0] || null,
+            {
+                shortName: 'OSMIFINÁLE',
+                name: `🏆 OSMIFINÁLE (${schedule.of[0]}. & ${schedule.of[1]}. KOLO)`,
+                info: "8 duelů na odvety (16 hráčů)",
+                isFinal: false
+            },
+            pasma.targetM === 32 ? (canLockMain && r32StageLocked) : canLockMain
+        );
+        ofDuels = ofStage.duels;
+        ofStageLocked = ofStage.isLocked;
+        rounds.push(ofStage.stageObj);
     }
 
     // ČTVRTFINÁLE (TOP 8)
-    let qfField = [];
-    if (pasma.targetM >= 16) {
-        qfField = ofDuels.map(d => d.winner).filter(Boolean);
-    } else {
-        qfField = mainField;
-    }
-
-    const qfDuels = [];
+    let qfDuels = [];
+    let qfStageLocked = true;
     if (schedule.qf) {
-        // 🎾 GRAND SLAM PÁROVÁNÍ PRO M = 8: Garantuje, že 1. a 2. král z Arény nehrají proti sobě, ale mohou se potkat až ve finále!
+        const qfField = pasma.targetM >= 16 ? ofDuels.map(d => d.winner) : mainField;
+        const qfSpecs = [];
+        // 🎾 GRAND SLAM PÁROVÁNÍ PRO M = 8: 1. a 2. král z Arény se mohou potkat až ve finále
         if (pasma.targetM === 8) {
             const pairings8 = [[0, 7], [3, 4], [1, 6], [2, 5]];
             pairings8.forEach((pair, idx) => {
-                const p1 = qfField[pair[0]] || null;
-                const p2 = qfField[pair[1]] || null;
-                qfDuels.push(buildDuel(p1, p2, schedule.qf[0], schedule.qf[1], `Čtvrtfinále • Duel ${idx + 1}`));
+                qfSpecs.push({
+                    p1: qfField[pair[0]] || null,
+                    p2: qfField[pair[1]] || null,
+                    title: `Čtvrtfinále • Duel ${idx + 1}`
+                });
             });
         } else {
             for (let i = 0; i < 4; i++) {
-                const p1 = qfField[i * 2] || null;
-                const p2 = qfField[i * 2 + 1] || null;
-                qfDuels.push(buildDuel(p1, p2, schedule.qf[0], schedule.qf[1], `Čtvrtfinále • Duel ${i + 1}`));
+                qfSpecs.push({
+                    p1: qfField[i * 2] || null,
+                    p2: qfField[i * 2 + 1] || null,
+                    title: `Čtvrtfinále • Duel ${i + 1}`
+                });
             }
         }
-        rounds.push({
-            name: `👑 ČTVRTFINÁLE (${schedule.qf[0]}. & ${schedule.qf[1]}. KOLO)`,
-            info: "4 duely na odvety (TOP 8)",
-            duels: qfDuels
-        });
+        const qfStage = buildStage(
+            'qf',
+            qfSpecs,
+            schedule.qf[0],
+            schedule.qf[1],
+            false,
+            schedule.sf?.[0] || null,
+            {
+                shortName: 'ČTVRTFINÁLE',
+                name: `👑 ČTVRTFINÁLE (${schedule.qf[0]}. & ${schedule.qf[1]}. KOLO)`,
+                info: "4 duely na odvety (TOP 8)",
+                isFinal: false
+            },
+            pasma.targetM >= 16 ? (canLockMain && ofStageLocked) : canLockMain
+        );
+        qfDuels = qfStage.duels;
+        qfStageLocked = qfStage.isLocked;
+        rounds.push(qfStage.stageObj);
     }
 
     // SEMIFINÁLE (TOP 4)
-    const sfField = qfDuels.map(d => d.winner).filter(Boolean);
-    const sfDuels = [];
+    let sfDuels = [];
+    let sfStageLocked = true;
     if (schedule.sf) {
-        const sf1 = buildDuel(sfField[0] || null, sfField[1] || null, schedule.sf[0], schedule.sf[1], "Semifinále • Duel 1");
-        const sf2 = buildDuel(sfField[2] || null, sfField[3] || null, schedule.sf[0], schedule.sf[1], "Semifinále • Duel 2");
-        sfDuels.push(sf1, sf2);
-        rounds.push({
-            name: `🔥 SEMIFINÁLE (${schedule.sf[0]}. & ${schedule.sf[1]}. KOLO)`,
-            info: "2 duely na odvety (TOP 4)",
-            duels: sfDuels
-        });
+        const sfField = qfDuels.map(d => d.winner);
+        const sfSpecs = [
+            { p1: sfField[0] || null, p2: sfField[1] || null, title: "Semifinále • Duel 1" },
+            { p1: sfField[2] || null, p2: sfField[3] || null, title: "Semifinále • Duel 2" }
+        ];
+        const sfStage = buildStage(
+            'sf',
+            sfSpecs,
+            schedule.sf[0],
+            schedule.sf[1],
+            false,
+            schedule.final || null,
+            {
+                shortName: 'SEMIFINÁLE',
+                name: `🔥 SEMIFINÁLE (${schedule.sf[0]}. & ${schedule.sf[1]}. KOLO)`,
+                info: "2 duely na odvety (TOP 4)",
+                isFinal: false
+            },
+            canLockMain && qfStageLocked
+        );
+        sfDuels = sfStage.duels;
+        sfStageLocked = sfStage.isLocked;
+        rounds.push(sfStage.stageObj);
     }
 
-    // GRAND FINÁLE (30. KOLO - 1 zápas ALL-IN)
-    const finalist1 = sfDuels[0]?.winner || null;
-    const finalist2 = sfDuels[1]?.winner || null;
-    const finalDuel = buildDuel(finalist1, finalist2, schedule.final, null, "Grand Finále", true);
-    rounds.push({
-        name: `🏆 GRAND FINÁLE (${schedule.final}. KOLO)`,
-        info: "Finálová bitva o Pohár • 1 zápas (ALL-IN)",
-        duels: [finalDuel]
-    });
+    // FINÁLE (30. KOLO - 1 zápas ALL-IN)
+    const finalSpecs = [
+        { p1: sfDuels[0]?.winner || null, p2: sfDuels[1]?.winner || null, title: "Finále" }
+    ];
+    const finalStage = buildStage(
+        'final',
+        finalSpecs,
+        schedule.final,
+        null,
+        true,
+        null,
+        {
+            shortName: 'FINÁLE',
+            name: `🏆 FINÁLE (${schedule.final}. KOLO)`,
+            info: "Finálová bitva o Pohár • 1 zápas (ALL-IN)",
+            isFinal: true
+        },
+        canLockMain && sfStageLocked
+    );
+    rounds.push(finalStage.stageObj);
 
     return {
-        byesCount: pasma.doubleByesCount,
-        doubleByesCount: pasma.doubleByesCount,
-        singleByesCount: pasma.singleByesCount,
-        targetSize: pasma.targetM,
-        rounds: rounds
+        playoffData: {
+            byesCount: pasma.doubleByesCount,
+            doubleByesCount: pasma.doubleByesCount,
+            singleByesCount: pasma.singleByesCount,
+            targetSize: pasma.targetM,
+            rounds: rounds
+        },
+        newStageLocks
     };
 }
