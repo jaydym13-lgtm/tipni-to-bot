@@ -5563,8 +5563,16 @@ async function synchronizujGrafikuLig() {
         try {
             const url = `https://www.thesportsdb.com/api/v1/json/${dbKey}/lookupleague.php?id=${theSportsDbLeagueId}`;
             const res = await fetch(url, { headers: browserHeaders, signal: AbortSignal.timeout(9000) });
+            if (!res.ok) {
+                console.warn(`⚠️ GRAFIKA [${leagueName}]: TheSportsDB vrátil HTTP ${res.status} (ID: ${theSportsDbLeagueId}).`);
+            }
             const data = res.ok ? await res.json() : null;
             const leagueObj = data?.leagues?.[0];
+            if (!leagueObj) {
+                console.warn(`⚠️ GRAFIKA [${leagueName}]: Chybí leagueObj v odpovědi (ID: ${theSportsDbLeagueId}).`);
+            } else {
+                console.log(`🔎 GRAFIKA [${leagueName}]: Načteno z API (badge=${Boolean(leagueObj.strBadge || leagueObj.strLogo)}, trophy=${Boolean(leagueObj.strTrophy)}, fanart=${Boolean(leagueObj.strFanart1 || leagueObj.strPoster)}).`);
+            }
 
             // 1. Uložení trofeje s ochranou proti přepsání
             const trophyUrl = leagueObj?.strTrophy;
