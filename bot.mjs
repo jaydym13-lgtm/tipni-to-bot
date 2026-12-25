@@ -32,7 +32,8 @@ const THESPORTSDB_LEAGUE_IDS = {
     "MS ve fotbale": "4429",
     "Tipsport Extraliga": "4923",
     "MS v hokeji": "4976",
-    "Liga mistrů": "4480"
+    "Liga mistrů": "4480",
+    "MS v hokeji U20": "5998"
 };
 
 // Seznam lig, které má bot v tomto běhu živě obsluhovat
@@ -5158,7 +5159,10 @@ async function synchronizujLogaTymu() {
             console.log(`🔎 LOGA [${leagueName}]: Načteno ${teams.length} týmů.`);
 
             for (const team of teams) {
-                const rawName = (team.strTeam || "").replace(/ Prague/g, " Praha");
+                let rawName = (team.strTeam || "").replace(/ Prague/g, " Praha");
+                if (leagueName === "MS v hokeji U20") {
+                    rawName = rawName.replace(/\s+Ice Hockey$/i, "").trim();
+                }
                 const domaci = slovnikTymu[rawName] || rawName;
                 const badgeUrl = team.strBadge || team.strTeamBadge;
                 if (!domaci || !badgeUrl) continue;
@@ -5548,7 +5552,8 @@ async function synchronizujGrafikuLig() {
         "Tipsport Extraliga": { slug: "extraliga", stadiumFallback: "https://www.thesportsdb.com/images/media/team/stadium/9e78ea1578330554.jpg" },
         "MS v hokeji": { slug: "ms_hokej", stadiumFallback: "https://www.thesportsdb.com/images/media/league/fanart/uwrytu1431627961.jpg" },
         "MS ve fotbale": { slug: "ms_fotbal", stadiumFallback: "https://www.thesportsdb.com/images/media/league/fanart/wvrwxx1431627993.jpg" },
-        "Liga mistrů": { slug: "liga_mistru", stadiumFallback: "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?q=80&w=1600&auto=format&fit=crop" }
+        "Liga mistrů": { slug: "liga_mistru", stadiumFallback: "https://images.unsplash.com/photo-1508098682722-e99c43a406b2?q=80&w=1600&auto=format&fit=crop" },
+        "MS v hokeji U20": { slug: "ms_hokej_u20", stadiumFallback: "" }
     };
 
     for (const [leagueName, cfg] of Object.entries(leagueKeys)) {
