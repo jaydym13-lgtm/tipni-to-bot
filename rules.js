@@ -68,6 +68,21 @@ export const PRAVIDLA_LIG = {
         topMatchMultiplier: 1,
         roundBonus: 0
     },
+    "MS v hokeji U20": {
+        presnyVysledek: 5,
+        chytraTendence: 3,         // Základ pro nepřesnou remízu = 3 b.
+        presnaRemiza: 6,           // Základ pro přesnou remízu = 6 b.
+        zakladniTendence: 2,
+        golUtechy: 0,
+        playoffBonus: 1,           // +1 b. za vítěze v OT / SN
+        penaltyNenatipovano: -1,   // -1 b. za nenatipovaný zápas (špatný tip = 0 b.)
+        bonusVitez: 10,            // 10 b. za celkového vítěze (stejně jako v Extralize)
+        bonusStrelec: 0,
+        bonusKanadskeBodovani: 0,
+        hasTopMatch: false,
+        topMatchMultiplier: 1,
+        roundBonus: 0
+    },
     "Tipsport Extraliga": {
         presnyVysledek: 5,
         chytraTendence: 3,         // Základ pro nepřesnou remízu = 3 b.
@@ -123,16 +138,18 @@ export const vypocitejBodyZapasu = (tipDomaci, tipHoste, resDomaci, resHoste, le
 
     let body = 0;
 
-    // 🏒 1. TIPSPORT EXTRALIGA
-    if (leagueName === "Tipsport Extraliga") {
+    // 🏒 1. TIPSPORT EXTRALIGA & MS V HOKEJI U20
+    if (leagueName === "Tipsport Extraliga" || leagueName === "MS v hokeji U20") {
         const jeTipRemiza = (tD === tH);
         const jeRealRemiza = (rD === rH);
+        const pouzitTop = Boolean(isTopMatch && pravidla.hasTopMatch);
+        const bodySpatnyTip = (leagueName === "MS v hokeji U20") ? 0 : -1;
 
         const trefilPostup = Boolean(tipPostup && resPostup && tipPostup === resPostup);
 
         if (jeTipRemiza && jeRealRemiza) {
             const jePresnaRemiza = (tD === rD && tH === rH);
-            if (isTopMatch) {
+            if (pouzitTop) {
                 return jePresnaRemiza 
                     ? (trefilPostup ? 11 : 10)
                     : (trefilPostup ? 8 : 6);
@@ -146,14 +163,14 @@ export const vypocitejBodyZapasu = (tipDomaci, tipHoste, resDomaci, resHoste, le
             const spravnaTendence = (tD > tH && rD > rH) || (tD < tH && rD < rH);
 
             if (presny) {
-                return isTopMatch ? 10 : 5;
+                return pouzitTop ? 10 : 5;
             } else if (spravnaTendence) {
-                return isTopMatch ? 4 : 2;
+                return pouzitTop ? 4 : 2;
             } else {
-                return -1;
+                return bodySpatnyTip;
             }
         } else {
-            return -1;
+            return bodySpatnyTip;
         }
     }
     // ⚽ 2. CHANCE LIGA & LIGA NÁRODŮ
@@ -217,7 +234,7 @@ export const formatujZobrazeneSkore = (gDomaci, gHoste, postup, leagueName, isPl
     const h = parseInt(gHoste, 10);
     if (isNaN(d) || isNaN(h)) return `${gDomaci}:${gHoste}`;
 
-    const jeExtraliga = leagueName === "Tipsport Extraliga";
+    const jeExtraliga = (leagueName === "Tipsport Extraliga" || leagueName === "MS v hokeji U20");
     const jePlayoffFotbal = Boolean(isPlayoff && leagueName !== "Liga mistrů");
 
     if ((jeExtraliga || jePlayoffFotbal) && d === h && postup) {
