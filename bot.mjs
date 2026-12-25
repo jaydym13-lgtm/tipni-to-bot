@@ -21,6 +21,7 @@ const SOFASCORE_TOURNAMENTS = {
     "Tipsport Extraliga": { id: 109, seasonId: 96126, sport: "ice-hockey", isUnique: false },
     "Liga mistrů": { id: 7, seasonId: 96518, sport: "football", isUnique: true },
     "MS v hokeji": { id: 3, seasonId: 81043, sport: "ice-hockey", isUnique: true },
+    "MS v hokeji U20": { id: 769, seasonId: 106218, sport: "ice-hockey", isUnique: true },
     "MS ve fotbale": { id: 16, seasonId: 96680, sport: "football", isUnique: true }
 };
 
@@ -35,7 +36,7 @@ const THESPORTSDB_LEAGUE_IDS = {
 };
 
 // Seznam lig, které má bot v tomto běhu živě obsluhovat
-const SEZNAM_LIG = (process.env.ACTIVE_LEAGUES || "Chance Liga,Premier League,Liga mistrů,MS ve fotbale,Tipsport Extraliga,MS v hokeji")
+const SEZNAM_LIG = (process.env.ACTIVE_LEAGUES || "Chance Liga,Premier League,Liga mistrů,MS ve fotbale,Tipsport Extraliga,MS v hokeji,MS v hokeji U20")
     .split(",")
     .map(l => l.trim())
     .filter(Boolean);
@@ -832,7 +833,18 @@ const slovnikTymu = {
     "Olympique Lyonnais": "Lyon", "Lyon": "Lyon",
     "Royale Union Saint-Gilloise": "Union SG",
     "Olympiacos FC": "Olympiacos",
-    "Bodø/Glimt": "Bodø/Glimt", "FK Bodø/Glimt": "Bodø/Glimt"
+    "Bodø/Glimt": "Bodø/Glimt", "FK Bodø/Glimt": "Bodø/Glimt",
+    // 🏒 MS V HOKEJI U20 (SPORTAPI7 - ID 769 / SEASON 106218)
+    "Czechia U20": "Česko U20", "Czech Republic U20": "Česko U20",
+    "Norway U20": "Norsko U20",
+    "Sweden U20": "Švédsko U20",
+    "Finland U20": "Finsko U20",
+    "Canada U20": "Kanada U20",
+    "Switzerland U20": "Švýcarsko U20",
+    "USA U20": "USA U20",
+    "Germany U20": "Německo U20",
+    "Latvia U20": "Lotyšsko U20",
+    "Slovakia U20": "Slovensko U20"
 };
 
 const PL_NORM = (str) => String(str || '').toLowerCase().trim();
@@ -982,14 +994,16 @@ const vypocitejBodyZapasuLocal = (tipDomaci, tipHoste, realDomaci, realHoste, ti
     const pravidla = PRAVIDLA_LIG[leagueName] || PRAVIDLA_LIG["DEFAULT"];
     let ziskaneBody = 0;
 
-    if (leagueName === "Tipsport Extraliga") {
+    if (leagueName === "Tipsport Extraliga" || leagueName === "MS v hokeji U20") {
         const jeTipRemiza = (tDom === tHos);
         const jeRealRemiza = (rDom === rHos);
+        const pouzitTop = Boolean(isTopMatch && pravidla.hasTopMatch);
+        const bodySpatnyTip = (leagueName === "MS v hokeji U20") ? 0 : -1;
         const trefilPostup = Boolean(tipPostup && realPostup && tipPostup === realPostup);
 
         if (jeTipRemiza && jeRealRemiza) {
             const jePresnaRemiza = (tDom === rDom && tHos === rHos);
-            if (isTopMatch) {
+            if (pouzitTop) {
                 return jePresnaRemiza 
                     ? (trefilPostup ? 11 : 10)
                     : (trefilPostup ? 8 : 6);
@@ -1002,14 +1016,14 @@ const vypocitejBodyZapasuLocal = (tipDomaci, tipHoste, realDomaci, realHoste, ti
             const presny = (tDom === rDom && tHos === rHos);
             const spravnaTendence = (tDom > tHos && rDom > rHos) || (tDom < tHos && rDom < rHos);
             if (presny) {
-                return isTopMatch ? 10 : 5;
+                return pouzitTop ? 10 : 5;
             } else if (spravnaTendence) {
-                return isTopMatch ? 4 : 2;
+                return pouzitTop ? 4 : 2;
             } else {
-                return -1;
+                return bodySpatnyTip;
             }
         } else {
-            return -1;
+            return bodySpatnyTip;
         }
     }
 
@@ -1340,6 +1354,7 @@ async function hydratujDataZFirestore() {
                             isPlayoff: zData.isPlayoff !== undefined ? zData.isPlayoff : false,
                             isTopMatch: zData.isTopMatch !== undefined ? zData.isTopMatch : false,
                             kolo: zData.kolo || "Šampionát",
+                            stage: zData.stage || "",
                             vysledek_domaci: zData.vysledek_domaci !== undefined ? zData.vysledek_domaci : undefined,
                             vysledek_hoste: zData.vysledek_hoste !== undefined ? zData.vysledek_hoste : undefined,
                             apiStatus: zData.apiStatus || "SCHEDULED",
@@ -1389,6 +1404,7 @@ async function hydratujDataZFirestore() {
                         isPlayoff: data.isPlayoff !== undefined ? data.isPlayoff : false,
                         isTopMatch: data.isTopMatch !== undefined ? data.isTopMatch : false,
                         kolo: data.kolo || "Šampionát",
+                        stage: data.stage || "",
                         vysledek_domaci: data.vysledek_domaci !== undefined ? data.vysledek_domaci : undefined,
                         vysledek_hoste: data.vysledek_hoste !== undefined ? data.vysledek_hoste : undefined,
                         apiStatus: data.apiStatus || "SCHEDULED",
@@ -1422,6 +1438,7 @@ async function hydratujDataZFirestore() {
                     isPlayoff: data.isPlayoff !== undefined ? data.isPlayoff : false,
                     isTopMatch: data.isTopMatch !== undefined ? data.isTopMatch : false,
                     kolo: data.kolo || "Šampionát",
+                    stage: data.stage || "",
                     vysledek_domaci: data.vysledek_domaci !== undefined ? data.vysledek_domaci : undefined,
                     vysledek_hoste: data.vysledek_hoste !== undefined ? data.vysledek_hoste : undefined,
                     apiStatus: data.apiStatus || "SCHEDULED",
@@ -4040,6 +4057,10 @@ function najdiLiveZapasVeFeedu(staryZapas, liveEventsList) {
         const rawA = ev.awayTeam?.name || "";
         const normH = PL_NORM(slovnikTymu[rawH] || rawH);
         const normA = PL_NORM(slovnikTymu[rawA] || rawA);
+        // 🛡️ ODDĚLENÍ U20 OD DOSPĚLÉ REPREZENTACE (zabrání shodě "česko u20".includes("česko"))
+        const jeApiU20 = normH.includes("u20") || normA.includes("u20");
+        const jeNasU20 = nasDom.includes("u20") || nasHos.includes("u20");
+        if (jeApiU20 !== jeNasU20) return false;
 
         // 2. PŘÍSNÉ POŘADATELSTVÍ: Domácí musí být domácí a hosté hosté (žádné prohazování inverted!)
         const direct = (normH === nasDom || normH.includes(nasDom) || nasDom.includes(normH)) &&
@@ -4840,8 +4861,49 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                     const rawHoste = item.awayTeam?.name || "Neznámý";
                     const domaci = slovnikTymu[rawDomaci] || rawDomaci;
                     const hoste = slovnikTymu[rawHoste] || rawHoste;
+                    let u20Stage = "";
+                    let u20Kolo = "";
+                    let u20IsPlayoff = false;
+                    if (leagueName === "MS v hokeji U20") {
+                        const rNameLower = String(item.roundInfo?.name || "").toLowerCase();
+                        const tNameLower = String(item.tournament?.name || "").toLowerCase();
+                        const combinedInfo = `${rNameLower} ${tNameLower}`;
+
+                        // 🚫 Zápasy o udržení / umístění se v tipovačce netipují
+                        if (
+                            combinedInfo.includes("relegat") ||
+                            combinedInfo.includes("playout") ||
+                            combinedInfo.includes("play-out") ||
+                            combinedInfo.includes("placement")
+                        ) {
+                            console.log(`⏭️ KALENDÁŘ [MS v hokeji U20]: Přeskakuji zápas o udržení/umístění: ${domaci} vs ${hoste} (${item.id}).`);
+                            continue;
+                        }
+
+                        if (rNameLower.includes("quarter")) {
+                            u20Stage = "QUARTER_FINALS";
+                            u20Kolo = "Čtvrtfinále";
+                            u20IsPlayoff = true;
+                        } else if (rNameLower.includes("semi")) {
+                            u20Stage = "SEMI_FINALS";
+                            u20Kolo = "Semifinále";
+                            u20IsPlayoff = true;
+                        } else if (rNameLower.includes("3rd") || rNameLower.includes("third") || rNameLower.includes("bronze")) {
+                            u20Stage = "THIRD_PLACE";
+                            u20Kolo = "Zápas o 3. místo";
+                            u20IsPlayoff = true;
+                        } else if (rNameLower.includes("final") || rNameLower.includes("gold")) {
+                            u20Stage = "FINAL";
+                            u20Kolo = "Finále";
+                            u20IsPlayoff = true;
+                        } else if (combinedInfo.includes("playoff") || combinedInfo.includes("knockout")) {
+                            u20Kolo = "Play-off";
+                            u20IsPlayoff = true;
+                        }
+                    }
+
                     const rawRound = item.roundInfo?.round || item.roundInfo?.name || "";
-                    const itemRoundNum = parseInt(String(rawRound).replace(/[^0-9]/g, ""), 10) || null;
+                    const itemRoundNum = u20IsPlayoff ? null : (parseInt(String(rawRound).replace(/[^0-9]/g, ""), 10) || null);
                     const itemMs = item.startTimestamp ? (item.startTimestamp * 1000) : 0;
 
                     const statusObj = item.status || {};
@@ -4882,6 +4944,7 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                     const existingEntry = Object.entries(RAM_CENTRAL_MATCHES[leagueName] || {}).find(([mId, z]) => {
                         if (claimedMatchIds.has(mId)) return false;
                         if (mId === String(item.id)) return true;
+                        if (leagueName === "MS v hokeji U20" && Boolean(z.isPlayoff) !== u20IsPlayoff) return false;
 
                         const zDomNorm = PL_NORM(slovnikTymu[z.domaci] || z.domaci);
                         const zHosNorm = PL_NORM(slovnikTymu[z.hoste] || z.hoste);
@@ -4914,13 +4977,13 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                     claimedMatchIds.add(matchId);
 
                     const roundNum = item.roundInfo?.round || 1;
-                    const isPlayoff = Boolean(item.roundInfo?.name && item.roundInfo.name.toLowerCase().includes("playoff"));
+                    const isPlayoff = u20IsPlayoff || Boolean(item.roundInfo?.name && item.roundInfo.name.toLowerCase().includes("playoff"));
 
                     const matchIsoDate = item.startTimestamp
                         ? new Date(item.startTimestamp * 1000).toISOString()
                         : new Date().toISOString();
 
-                    let spravneKolo = isPlayoff ? "Play-off" : `${roundNum}. kolo`;
+                    let spravneKolo = u20IsPlayoff ? u20Kolo : (isPlayoff ? "Play-off" : `${roundNum}. kolo`);
 
                     // 🏆 Specifické ošetření pro Ligu mistrů: Jarní část 2027 dostane název Play-off, podzimní kola zůstanou 1.–8. kolo
                     if (leagueName === "Liga mistrů") {
@@ -4943,6 +5006,9 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                         kolo: spravneKolo,
                         isPlayoff: isPlayoff || false
                     };
+                    if (u20Stage) {
+                        matchPayload.stage = u20Stage;
+                    }
 
                     const uzJeUzavrenyVDB = (stary.apiStatus === "FINISHED") || (stary.vysledek_domaci !== undefined && stary.vysledek_domaci !== null && stary.apiStatus !== "IN_PLAY" && stary.apiStatus !== "PAUSED");
 
@@ -5010,6 +5076,7 @@ async function synchronizujRozpisyVsechLig(isDeep = false) {
                         stary.vysledek_domaci === matchPayload.vysledek_domaci &&
                         stary.vysledek_hoste === matchPayload.vysledek_hoste &&
                         stary.apiStatus === (matchPayload.apiStatus || stary.apiStatus || "SCHEDULED") &&
+                        (stary.stage || "") === (matchPayload.stage || "") &&
                         stary.postup === (matchPayload.postup || stary.postup || "")
                     );
 
